@@ -7,9 +7,11 @@ modules it calls.
 
 The selection discipline is structural. After Stage 0 loads the bars, a symbol
 date's bars are handed to the selector **only when the date belongs to the
-research split**. Stage 1 buckets, family ranking and exit-parameter ranking are
-computed from that research partition alone; validation and OOS frames are read
-only by :func:`evaluate_shortlist`, which never changes the frozen shortlist.
+research split** and only for uniquely reconstructed signals. Stage 1 buckets,
+family ranking and exit-parameter ranking are computed from that accepted
+research partition alone; validation and OOS frames are read only by
+:func:`evaluate_shortlist`, which never changes the frozen shortlist. Derived
+scanner floors are recorded as descriptive findings and are never applied.
 
 Confidence intervals on OOS expectancy are Student-t intervals on realised net
 P&L, never Wilson intervals on win rate. A missing or non-positive lower bound
@@ -68,11 +70,6 @@ _FLOOR_DIMENSIONS = (
     ("vol_ratio_bucket", "vol_ratio_min"),
     ("rsi_bucket", "rsi_min"),
 )
-_FILTER_COLUMNS = (
-    ("chg_pct", "chg_pct_min"),
-    ("vol_ratio", "vol_ratio_min"),
-    ("rsi14_15m", "rsi_min"),
-)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -130,12 +127,14 @@ def _label_floor(label: object) -> float | None:
 
 
 def scanner_filters_from_buckets(buckets: pd.DataFrame) -> dict[str, float]:
-    """Derive scanner floors from Stage 1 buckets of the research split only.
+    """Derive descriptive scanner floors from research-only Stage 1 buckets.
 
     A bucket must clear ``MIN_BUCKET_EVENTS`` to lead; when none does, the
     overall research leader is used so an empty or tiny sample cannot suppress a
-    decision silently. Only a successful derivation adds a key: a missing
-    dimension means no filter, never a fabricated threshold.
+    finding silently. Only a successful derivation adds a key. These floors are
+    recorded as a research finding ("best scanner thresholds") and are never
+    applied to the shortlist: applying them after the fact would change the
+    frozen candidate set and mix selection with evaluation.
     """
     frame = buckets if isinstance(buckets, pd.DataFrame) else pd.DataFrame(buckets)
     filters: dict[str, float] = {}
@@ -165,17 +164,6 @@ def scanner_filters_from_buckets(buckets: pd.DataFrame) -> dict[str, float]:
         if floor is not None:
             filters[key] = floor
     return filters
-
-
-def apply_scanner_filters(signals: pd.DataFrame, filters: Mapping[str, float]) -> pd.DataFrame:
-    """Return the rows passing the frozen research-derived scanner floors."""
-    result = signals
-    for column, key in _FILTER_COLUMNS:
-        floor = filters.get(key)
-        if floor is None or not math.isfinite(float(floor)) or column not in result.columns:
-            continue
-        result = result[pd.to_numeric(result[column], errors="coerce") >= float(floor)]
-    return result
 
 
 def _fmt_number(value: object) -> str:
@@ -295,15 +283,20 @@ def _restrict_sessions(
     return {key: sessions[key] for key in keys if key in sessions}
 
 
+def _accepted_signals(frame: pd.DataFrame) -> pd.DataFrame:
+    """Only uniquely reconstructed signals with a resolved time may be screened."""
+    return frame.loc[
+        (frame["reconstruction_status"] == signal_time.UNIQUE) & frame["signal_time"].notna()
+    ].copy()
+
+
 def _generate_entries(
     frame: pd.DataFrame,
     sessions: Mapping[tuple[str, str], pd.DataFrame],
     rules: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, list[Any]]:
     """Generate deterministic entries once per rule for a given signal frame."""
-    accepted = frame.loc[
-        (frame["reconstruction_status"] == signal_time.UNIQUE) & frame["signal_time"].notna()
-    ]
+    accepted = _accepted_signals(frame)
     generated: dict[str, list[Any]] = {}
     for name, rule in rules.items():
         collected = []
@@ -351,8 +344,9 @@ def build_shortlist(
 
     Family ranking uses one pinned exit (``fixed_2r``); exit-parameter ranking
     then uses the research sweep for each surviving family. Both use only the
-    research split and its bars. Scanner floors come from research Stage 1
-    buckets. The frozen result is written to ``shortlist.md`` as evidence.
+    research split and its bars. Scanner floors are merely recorded from
+    research Stage 1 buckets (descriptive findings, never applied as filters).
+    The frozen result is written to ``shortlist.md`` as evidence.
     """
     filters = scanner_filters_from_buckets(buckets)
     rules = entries.ENTRY_RULES
@@ -420,8 +414,13 @@ def _write_shortlist_report(
         "",
         f"- Research rows: {len(research)}; unique signal dates: "
         f"{pd.to_datetime(research['date']).dt.date.nunique() if not research.empty else 0}",
-        f"- Scanner floors derived from research Stage 1 buckets: {dict(filters) or 'none'}",
+        f"- Scanner floors from research Stage 1 buckets (recorded, not applied): "
+        f"{dict(filters) or 'none'}",
         f"- Candidate count: {len(shortlist)}",
+        "",
+        "The scanner floors above are a descriptive research finding (best scanner "
+        "thresholds), not filters. No signal was removed or re-selected by them: the "
+        "frozen candidates were ranked on all accepted research signals.",
         "",
         "## Family ranking (research expectancy, net of costs)",
         "",
@@ -455,7 +454,13 @@ def _write_shortlist_report(
 
 
 def _trade_records(result: BacktestResult) -> list[dict[str, Any]]:
-    """Stage 2 entry timestamps with net P&L and realised excursions."""
+    """Stage 2 ACTUAL ENTRY timestamps with net P&L and realised excursions.
+
+    ``timestamp`` is the entry fill time so the report's entry-time-window table
+    buckets on entries, not exits. MFE/MAE are realised entry-to-exit excursions
+    (a lower bound on true intraday extremes), never interchangeable with the
+    Stage 1 signal-bar excursions. ``exit_timestamp`` is retained for audit.
+    """
     rows: list[dict[str, Any]] = []
     for trade in result.trades:
         price = abs(float(trade.price))
@@ -467,7 +472,8 @@ def _trade_records(result: BacktestResult) -> list[dict[str, Any]]:
         )
         rows.append(
             {
-                "timestamp": trade.exit_timestamp,
+                "timestamp": trade.timestamp,
+                "exit_timestamp": trade.exit_timestamp,
                 "pnl_net": float(trade.pnl_net),
                 "mfe": max(excursion, 0.0),
                 "mae": max(-excursion, 0.0),
@@ -563,6 +569,8 @@ def evaluate_shortlist(
                 f"CI is a 95% Student-t interval on OOS net P&L (ci_low={_fmt_number(ci_low)}).",
                 f"Gate multiplier {multiplier:g}x expectancy {_fmt_number(doubled)}; "
                 "short borrow and price-band filters are unverified assumptions.",
+                "Scanner floors listed above are recorded, not applied: descriptive "
+                "research findings only. The frozen shortlist used all accepted signals.",
             ],
         }
 
@@ -661,7 +669,12 @@ def write_manifest(
         "stage": stage,
         "selection_rule": "research partition only; shortlist frozen before validation/OOS evaluation",
         "shortlist": f"{len(shortlist or [])} candidates" if shortlist is not None else "n/a",
-        "scanner_floors": str(dict(filters)) if filters is not None else "n/a",
+        "scanner_floors_recorded_not_applied": (
+            f"{dict(filters)} (descriptive research finding only; no signal was filtered "
+            "or re-selected)"
+            if filters is not None
+            else "n/a"
+        ),
         "expectancy_ci": f"{CI_CONFIDENCE:.0%} Student-t interval on OOS trade net P&L",
     }
     report.write_run_manifest(Path(reports_dir) / report.RUN_MANIFEST, inputs)
@@ -690,14 +703,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     status_counts = reconstructed["reconstruction_status"].value_counts().to_dict()
     print(f"Reconstruction: {status_counts}")
     parts = validation.split_by_date(reconstructed, tuple(float(v) for v in config["splits"]))
-    screened = stage1_screen.screen_events(parts["research"], sessions)
+    # Stage 1 is structurally research-only: accepted research rows and only
+    # their bars. No validation/OOS signal or bar reaches the screen.
+    research_accepted = _accepted_signals(parts["research"])
+    research_stage1_sessions = _restrict_sessions(sessions, _session_keys(research_accepted))
+    screened = stage1_screen.screen_events(research_accepted, research_stage1_sessions)
     buckets = stage1_screen.bucket_screen(screened)
     report.write_scanner_summary(buckets, reports_dir / "scanner_summary.md")
     print(f"Stage 1: {len(screened)} research signals, {len(buckets)} buckets")
 
     shortlist, filters, family_scores = build_shortlist(
-        parts["research"],
-        _restrict_sessions(sessions, _session_keys(parts["research"])),
+        research_accepted,
+        research_stage1_sessions,
         buckets,
         config,
         reports_dir,

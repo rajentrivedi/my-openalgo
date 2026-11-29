@@ -16,8 +16,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from research.src.backtest import BacktestResult, Trade
 from research.src.run_pipeline import (
-    apply_scanner_filters,
+    _accepted_signals,
+    _restrict_sessions,
+    _session_keys,
+    _trade_records,
+    _write_shortlist_report,
     expectancy_ci,
     parse_args,
     run_audit_stage,
@@ -98,20 +103,72 @@ def test_scanner_filters_come_from_research_buckets_only() -> None:
     assert filters == {"chg_pct_min": 2.5, "vol_ratio_min": 3.0, "rsi_min": 50.0}
 
 
-def test_apply_scanner_filters_does_not_mutate() -> None:
-    signals = pd.DataFrame(
+def test_shortlist_report_marks_floors_as_recorded_not_applied(tmp_path: Path) -> None:
+    """Derived scanner floors are descriptive research findings, not applied filters."""
+    research = pd.DataFrame({"date": pd.to_datetime(["2026-01-01"]), "symbol": ["TEST"]})
+    _write_shortlist_report(tmp_path, [], {"rsi_min": 75.0}, {}, [], research)
+    text = (tmp_path / "shortlist.md").read_text(encoding="utf-8")
+    assert "recorded, not applied" in text
+    assert "{'rsi_min': 75.0}" in text
+
+
+def test_trade_records_use_entry_timestamp() -> None:
+    """The time-window table must bucket on actual entries, not on exits."""
+    entry = pd.Timestamp("2026-01-02 09:31:00", tz="Asia/Kolkata")
+    exit_stamp = pd.Timestamp("2026-01-02 10:15:00", tz="Asia/Kolkata")
+    trade = Trade(
+        signal_id="2026-01-02|TEST",
+        symbol="TEST",
+        date="2026-01-02",
+        direction="long",
+        rule="orb_5",
+        timestamp=entry,
+        price=100.0,
+        stop=99.0,
+        target=102.0,
+        exit_timestamp=exit_stamp,
+        exit_price=101.0,
+        exit_reason="target",
+        pnl_gross=100.0,
+        pnl_net=80.0,
+        r_multiple=0.8,
+        quantity=100,
+        fees=20.0,
+    )
+    rows = _trade_records(
+        BacktestResult(
+            trades=[trade],
+            equity_curve=pd.Series(dtype=float),
+            blocked_entries=pd.DataFrame(),
+        )
+    )
+    assert len(rows) == 1
+    assert rows[0]["timestamp"] == entry
+    assert rows[0]["timestamp"] != exit_stamp
+    assert rows[0]["exit_timestamp"] == exit_stamp
+    assert rows[0]["pnl_net"] == 80.0
+
+
+def test_stage1_input_is_restricted_to_accepted_research_rows() -> None:
+    """Stage 1 receives only unique research signals and only their bars."""
+    accepted_time = pd.Timestamp("2026-01-01 09:29:00", tz="Asia/Kolkata")
+    frame = pd.DataFrame(
         {
-            "chg_pct": [2.0, 2.5, 2.5],
-            "vol_ratio": [3.0, 2.0, 4.0],
-            "rsi14_15m": [60.0, 70.0, 50.0],
+            "reconstruction_status": ["unique", "ambiguous", "unique"],
+            "signal_time": [accepted_time, pd.NaT, accepted_time],
+            "symbol": ["A", "B", "C"],
+            "date": ["2026-01-01"] * 3,
         }
     )
-    original = signals.copy(deep=True)
-    filtered = apply_scanner_filters(
-        signals, {"chg_pct_min": 2.5, "vol_ratio_min": 3.0, "rsi_min": 50.0}
-    )
-    assert list(filtered.index) == [2]
-    pd.testing.assert_frame_equal(signals, original)
+    sessions = {
+        (symbol, "2026-01-01"): pd.DataFrame({"close": [1.0]}) for symbol in ("A", "B", "C", "D")
+    }
+    accepted = _accepted_signals(frame)
+    assert list(accepted["symbol"]) == ["A", "C"]
+    assert set(_restrict_sessions(sessions, _session_keys(accepted))) == {
+        ("A", "2026-01-01"),
+        ("C", "2026-01-01"),
+    }
 
 
 def test_parse_args_defaults_and_stage() -> None:
