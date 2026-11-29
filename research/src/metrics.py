@@ -11,6 +11,10 @@ factor is ``inf`` rather than a crash or a silently capped number. Because a
 :class:`~research.src.backtest.Trade` records only entry and exit prices, the
 per-symbol MFE/MAE figures are *realised* favourable/adverse excursions from
 entry to exit (a lower bound on true intraday extremes), in percent of price.
+
+There is no opening-capital mark in a Task 9 equity curve, so capital is
+reconstructed as ``curve.iloc[-1] - sum(pnl_net)`` and used as the base for
+returns, drawdown peaks and capital utilisation.
 """
 
 from __future__ import annotations
@@ -76,21 +80,33 @@ def _profit_factor(net: np.ndarray) -> float:
     return float(wins.sum()) / gross_loss if gross_loss > 0 else 0.0
 
 
-def _initial_capital(curve: pd.Series) -> float:
-    """Opening account equity, or NaN when the curve cannot supply it."""
+def _realised_pnl(trades: Sequence[Trade]) -> float:
+    """Sum of net P&L across closed trades, with stable floating-point addition."""
+    return math.fsum(float(trade.pnl_net) for trade in trades)
+
+
+def _opening_capital(curve: pd.Series, trades: Sequence[Trade]) -> float:
+    """Reconstruct opening capital from the final cash mark of the curve.
+
+    Task 9 emits no opening-capital mark: ``curve.iloc[0]`` is the first bar's
+    mark-to-market and can also include entry fees. Its ledger invariant is
+    ``ending equity == capital + sum(pnl_net)`` once every position is squared
+    off, so subtracting realised net P&L from the final mark recovers capital.
+    Returns NaN when the curve cannot supply that final mark.
+    """
     if curve.empty or not isinstance(curve.index, pd.DatetimeIndex):
         return math.nan
-    value = float(curve.iloc[0])
-    return value if math.isfinite(value) and value > 0 else math.nan
+    opening = float(curve.iloc[-1]) - _realised_pnl(trades)
+    return opening if math.isfinite(opening) and opening > 0 else math.nan
 
 
-def _daily_returns(curve: pd.Series, capital: float) -> pd.Series:
-    """Fractional returns of end-of-day equity, first day measured from ``capital``."""
+def _daily_returns(curve: pd.Series, opening: float) -> pd.Series:
+    """Fractional returns of end-of-day equity, first day measured from ``opening``."""
     closes = curve.groupby(curve.index.normalize()).last().astype(float)
     if closes.empty:
         return pd.Series(dtype=float)
     previous = closes.shift(1)
-    previous.iloc[0] = capital
+    previous.iloc[0] = opening
     returns = closes / previous - 1.0
     return returns.replace([np.inf, -np.inf], np.nan).dropna()
 
@@ -161,17 +177,19 @@ def compute_metrics(result: BacktestResult) -> dict[str, float | int]:
     )
 
     curve = result.equity_curve
-    capital = _initial_capital(curve)
-    if not math.isfinite(capital):
+    opening = _opening_capital(curve, trades)
+    if not math.isfinite(opening):
         return metrics
 
-    daily = _daily_returns(curve, capital)
-    peak = curve.cummax()
-    denominator = peak.replace(0, np.nan)
-    drawdowns = (peak - curve) / denominator
-    max_drawdown = float(drawdowns.max()) * 100 if not drawdowns.empty else 0.0
+    daily = _daily_returns(curve, opening)
+    levels = np.concatenate(([opening], curve.to_numpy(dtype=float)))
+    peaks = np.maximum.accumulate(levels)[1:]
+    denominators = np.where(peaks > 0, peaks, np.nan)
+    depths = (peaks - curve.to_numpy(dtype=float)) / denominators
+    finite = np.isfinite(depths)
+    max_drawdown = float(np.max(depths[finite])) * 100 if finite.any() else 0.0
 
-    metrics["net_return"] = float(curve.iloc[-1] / capital - 1.0) * 100
+    metrics["net_return"] = _realised_pnl(trades) / opening * 100
     metrics["max_drawdown"] = max(0.0, max_drawdown)
     if not daily.empty:
         mean_daily = float(daily.mean())
@@ -185,7 +203,7 @@ def compute_metrics(result: BacktestResult) -> dict[str, float | int]:
 
     exposure, peak_notional = _occupancy(curve, trades)
     metrics["exposure"] = exposure
-    metrics["capital_utilisation"] = peak_notional / capital * 100
+    metrics["capital_utilisation"] = peak_notional / opening * 100
     return metrics
 
 
@@ -205,19 +223,26 @@ def _wilson_interval(wins: int, total: int) -> tuple[float, float]:
     return max(0.0, centre - margin), min(1.0, centre + margin)
 
 
-def _symbol_drawdown(net: np.ndarray, capital: float) -> float:
-    """Peak-to-trough drop of cumulative net P&L, in percent of starting capital."""
+def _symbol_drawdown(net: np.ndarray, opening: float) -> float:
+    """Peak-to-trough drop of cumulative net P&L, in percent of opening capital.
+
+    The peak is seeded with the starting level so an all-losing symbol reports
+    its drop from the opening balance rather than a spurious zero.
+    """
     if net.size == 0:
         return 0.0
     cumulative = np.cumsum(net)
-    peak = np.maximum.accumulate(cumulative)
-    if math.isfinite(capital) and capital > 0:
-        equity = capital + cumulative
-        equity_peak = np.maximum.accumulate(equity)
-        depth = (equity_peak - equity) / equity_peak
+    if math.isfinite(opening) and opening > 0:
+        equity = opening + cumulative
+        levels = np.concatenate(([opening], equity))
+        peaks = np.maximum.accumulate(levels)[1:]
+        depths = (peaks - equity) / np.where(peaks > 0, peaks, np.nan)
     else:
-        depth = (peak - cumulative) / np.where(peak > 0, peak, 1.0)
-    return max(0.0, float(np.max(depth)) * 100)
+        levels = np.concatenate(([0.0], cumulative))
+        peaks = np.maximum.accumulate(levels)[1:]
+        depths = (peaks - cumulative) / np.where(peaks > 0, peaks, np.nan)
+    finite = np.isfinite(depths)
+    return max(0.0, float(np.max(depths[finite])) * 100) if finite.any() else 0.0
 
 
 def stock_ranking(result: BacktestResult, min_trades: int = 10) -> pd.DataFrame:
@@ -233,7 +258,7 @@ def stock_ranking(result: BacktestResult, min_trades: int = 10) -> pd.DataFrame:
     if not grouped:
         return pd.DataFrame(columns=list(RANKING_COLUMNS))
 
-    capital = _initial_capital(result.equity_curve)
+    opening = _opening_capital(result.equity_curve, result.trades)
     rows: list[dict[str, float | int | str]] = []
     for symbol, trades in grouped.items():
         net = np.asarray([float(trade.pnl_net) for trade in trades], dtype=float)
@@ -267,7 +292,7 @@ def stock_ranking(result: BacktestResult, min_trades: int = 10) -> pd.DataFrame:
                 "win_rate": win_rate,
                 "expectancy": float(net.mean()),
                 "profit_factor": _profit_factor(net),
-                "drawdown": _symbol_drawdown(net, capital),
+                "drawdown": _symbol_drawdown(net, opening),
                 "wilson_low": wilson_low,
                 "wilson_high": wilson_high,
             }

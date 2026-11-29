@@ -258,3 +258,98 @@ def test_ranking_kennels_losses_in_drawdown_and_mae():
     assert row["mfe"] == pytest.approx(5.0)
     assert row["drawdown"] > 0
     assert np.isfinite(row["wilson_low"])
+
+
+# --- real-engine regression: opening capital is reconstructed, not curve[0] ---
+
+
+def test_real_engine_metrics_use_reconstructed_opening_capital():
+    """Task 9 emits no opening mark; the first curve point is mark-to-market."""
+    from research.src.backtest import run_backtest
+    from research.src.costs import CostModel
+    from research.src.entries import Entry
+    from research.src.metrics import compute_metrics
+
+    date = "2026-02-02"
+    index = pd.date_range(f"{date} 09:15", periods=3, freq="min", tz=IST)
+    # Entry on the first bar at 100, that bar closes at 110, and there is no
+    # rule exit, so the EOD square-off fills at 110 with real fees/slippage.
+    bars = pd.DataFrame(
+        {
+            "open": [100.0, 110.0, 110.0],
+            "high": [110.0, 110.25, 110.25],
+            "low": [99.0, 109.75, 109.75],
+            "close": [110.0, 110.0, 110.0],
+            "volume": [1000.0] * 3,
+        },
+        index=index,
+    )
+    cost = CostModel.from_config(
+        {
+            "costs": {
+                "brokerage_per_order": 20,
+                "brokerage_pct": 0.0003,
+                "stt_intraday_pct": 0.00025,
+                "exchange_txn_pct": 0.0000307,
+                "gst_pct": 0.18,
+                "sebi_pct": 0.000001,
+                "stamp_duty_buy_pct": 0.00003,
+                "slippage_bps": 10,
+                "spread_bps": 2,
+            }
+        }
+    )
+    entry = Entry("real-1", "REAL", date, "long", "r", _ts(date, "09:15"), 100.0, 99.0, 120.0)
+    result = run_backtest(
+        [entry],
+        {("REAL", date): bars},
+        cost,
+        {
+            "capital": 10_000,
+            "risk_per_trade_pct": 0.5,
+            "daily_max_loss": 3_000,
+            "max_concurrent_positions": 5,
+        },
+    )
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    realised = math.fsum(t.pnl_net for t in result.trades)
+    opening = float(result.equity_curve.iloc[-1]) - realised
+
+    # The pinned failure mode: curve[0] is a marked-to-market value, not capital.
+    assert trade.fees > 0
+    assert float(result.equity_curve.iloc[0]) != pytest.approx(opening)
+    assert opening == pytest.approx(10_000.0)
+
+    m = compute_metrics(result)
+    assert m["net_return"] == pytest.approx(realised / opening * 100)
+    assert m["capital_utilisation"] == pytest.approx(trade.price * trade.quantity / opening * 100)
+    close_equity = float(result.equity_curve.iloc[-1])
+    first_day_return = (close_equity / opening - 1.0) * 100
+    assert m["avg_daily_return"] == pytest.approx(first_day_return)
+    assert m["best_day"] == pytest.approx(first_day_return)
+    assert m["worst_day"] == pytest.approx(first_day_return)
+
+
+# --- per-symbol drawdown seeds the opening peak ------------------------------
+
+
+def test_single_losing_trade_symbol_has_nonzero_drawdown():
+    from research.src.metrics import stock_ranking
+
+    row = stock_ranking(
+        _result([_trade("a", "LOSER", "2026-01-01", -50.0, exit_price=95.0)]), min_trades=1
+    ).iloc[0]
+    assert row["drawdown"] == pytest.approx(0.5)
+
+
+def test_all_losing_symbol_drawdown_measured_from_opening():
+    from research.src.metrics import stock_ranking
+
+    trades = [
+        _trade("a", "LOSER", "2026-01-01", -30.0, exit_price=95.0),
+        _trade("b", "LOSER", "2026-01-02", -20.0, exit_price=95.0),
+    ]
+    row = stock_ranking(_result(trades), min_trades=2).iloc[0]
+    # Opening peak 10000, worst equity 9950 -> 0.5% drawdown, not zero.
+    assert row["drawdown"] == pytest.approx(0.5)
