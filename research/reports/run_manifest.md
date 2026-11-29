@@ -1,7 +1,7 @@
 # Run manifest
 
-- Generated (UTC): `2026-11-29T09:09:55Z`
-- Code version: `git 3c6c2c2d84e26116fb5762b4ad2c4e2ad1f2424e; research/src sha256 7f52c855b893c753b50c16834d537904cc344ee22446303c667f9959fe0f0ac7`
+- Generated (UTC): `2026-11-29T09:37:32Z`
+- Code version: `git ab34f28ef91de24a0dee615fdcad47c0ef789610; research/src sha256 aee4a33d1618b8197ed21f6e37714a2f8bb0dd474a4ae5d20202242d369d331a`
 - All hashes are SHA-256 of the input bytes at run time.
 
 ## Inputs
