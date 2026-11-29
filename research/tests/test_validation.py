@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
+
+import numpy as np
 import pandas as pd
 import pytest
 
+from research.src import validation
 from research.src.backtest import BacktestResult, Trade
+from research.src.costs import CostModel, slippage_price, trade_cost
 from research.src.metrics import compute_metrics
 from research.src.validation import (
     acceptance_gate,
@@ -74,6 +80,37 @@ def _result(trades: list[Trade]) -> BacktestResult:
         levels.append(levels[-1] + pnl)
     curve = pd.Series(levels[1:], index=pd.DatetimeIndex(index), dtype=float, name="equity")
     return BacktestResult(trades=trades, equity_curve=curve, blocked_entries=pd.DataFrame())
+
+
+def _direct_recost_expectancy(
+    result: BacktestResult, multiplier: float, *, include_fees: bool = True
+) -> float:
+    """Independent re-cost with the pinned primitives at scaled friction."""
+    base = CostModel.from_config(validation._config())
+    model = replace(
+        base,
+        slippage_bps=base.slippage_bps * multiplier,
+        spread_bps=base.spread_bps * multiplier,
+    )
+    nets: list[float] = []
+    for trade in result.trades:
+        short = str(trade.direction).lower() == "short"
+        entry_side = "sell" if short else "buy"
+        exit_side = "buy" if short else "sell"
+        quantity = int(trade.quantity)
+        entry_fill = slippage_price(model, float(trade.price), entry_side)
+        exit_fill = slippage_price(model, float(trade.exit_price), exit_side)
+        price_pnl = (
+            (entry_fill - exit_fill) * quantity if short else (exit_fill - entry_fill) * quantity
+        )
+        fees = (
+            trade_cost(model, entry_side, entry_fill, quantity)
+            + trade_cost(model, exit_side, exit_fill, quantity)
+            if include_fees
+            else 0.0
+        )
+        nets.append(price_pnl - fees)
+    return float(np.mean(nets))
 
 
 @pytest.fixture
@@ -187,11 +224,49 @@ def test_acceptance_gate_ci_low_must_be_strictly_positive():
     assert acceptance_gate(good, 1e-9, 0.01)[0]
 
 
-def test_cost_stress_test_one_x_matches_base_expectancy(backtest_result_fixture):
+def test_acceptance_gate_accepts_raw_compute_metrics_keys(backtest_result_fixture):
+    metrics = dict(compute_metrics(backtest_result_fixture))
+    metrics["total_trades"] = 40
+    assert acceptance_gate(metrics, 0.1, 1.0) == (True, [])
+
+
+def test_acceptance_gate_prefers_report_spelling_when_both_present():
+    both = {
+        "oos_trades": 40,
+        "total_trades": 1,
+        "profit_factor": 2.0,
+        "max_drawdown_pct": 5.0,
+        "max_drawdown": 99.0,
+    }
+    assert acceptance_gate(both, 0.1, 1.0) == (True, [])
+
+
+def test_cost_stress_test_matches_direct_recost_at_scaled_fees(backtest_result_fixture):
     out = cost_stress_test(backtest_result_fixture, [1.0, 2.0, 3.0])
-    assert out.expectancy.iloc[0] == pytest.approx(
-        compute_metrics(backtest_result_fixture)["expectancy"]
+    for row, multiplier in zip(out.itertuples(), (1.0, 2.0, 3.0), strict=True):
+        assert row.multiplier == multiplier
+        assert row.expectancy == pytest.approx(
+            _direct_recost_expectancy(backtest_result_fixture, multiplier), abs=1e-9
+        )
+
+
+def test_cost_stress_test_recomputes_fees_on_scaled_fills(backtest_result_fixture):
+    out = cost_stress_test(backtest_result_fixture, [2.0])
+    without_fees = _direct_recost_expectancy(backtest_result_fixture, 2.0, include_fees=False)
+    assert out.expectancy.iloc[0] < without_fees
+
+
+def test_cost_stress_test_uses_configured_gate_multiplier(monkeypatch, backtest_result_fixture):
+    patched = copy.deepcopy(validation._config())
+    patched["gate"]["slippage_multiplier"] = 4.0
+    monkeypatch.setattr(validation, "_config", lambda: patched)
+    out = cost_stress_test(backtest_result_fixture)
+    assert list(out.multiplier) == [1.0, 4.0, 3.0]
+    assert out.expectancy.iloc[1] < out.expectancy.iloc[0]
+    _, reasons = acceptance_gate(
+        {"total_trades": 40, "profit_factor": 1.5, "max_drawdown": 5.0}, 0.1, -1.0
     )
+    assert any("4x" in reason for reason in reasons)
 
 
 def test_cost_stress_test_empty_result_is_nan():
@@ -219,7 +294,7 @@ def test_parameter_sensitivity_flags_single_dominant_level():
     assert list(frame.params) == list(results)
     dominant = frame.loc[frame.params == "vol_ratio=1.5"].iloc[0]
     assert bool(dominant.fragile) is True
-    assert dominant.dominance_share == pytest.approx(100.0 / 105.0)
+    assert dominant.dominance_share == pytest.approx(400.0 / 415.0)
     assert not frame.loc[frame.params != "vol_ratio=1.5", "fragile"].any()
 
 

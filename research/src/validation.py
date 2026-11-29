@@ -12,28 +12,27 @@ gate vocabulary (explicit because the key names differ and the units must not):
 * ``max_drawdown_pct`` <- ``metrics["max_drawdown"]`` -- **already a percent** in
   Task 10; do not multiply by 100 again.
 
-``cost_stress_test`` re-costs the *recorded* trades at higher execution friction.
-It is an analytic re-cost, not a fresh call to ``run_backtest``: a
-:class:`~research.src.backtest.BacktestResult` stores only closed trades, an
-equity curve and blocked entries, so the original entries, sessions, capital
-ledger and daily-loss state cannot be reconstructed. For multiplicative
-slippage, the exact per-trade friction drag at 1x is
-``factor * (|entry_price| + |exit_price|) * quantity`` with
-``factor = (slippage_bps + spread_bps) / 10000``. For engine output,
-``pnl_net(1x) = pnl_gross - drag - fees`` (``fees`` being the recorded 1x
-charges), so anchoring on the recorded ``pnl_net`` and subtracting only the
-*incremental* drag, ``pnl_net(m) = pnl_net(1x) - (m - 1) * drag``, is identical
-on real results and exact at 1x for any ``BacktestResult``. Scaling only that
-drag isolates execution-friction sensitivity at *fixed* quantity and fixed
-fees. A true re-run would also resize positions
-(the engine sizes from the slipped fill) and could change daily-loss blocks;
-those second-order effects are out of scope here and must not be claimed.
+``cost_stress_test`` re-costs each recorded trade at a scaled friction level
+with the pinned cost primitives: fills from ``slippage_price`` with
+``slippage_bps``/``spread_bps`` multiplied by m, fees from ``trade_cost`` on
+those same filled prices, and price P&L from the raw entry/exit prices at the
+recorded quantity. At 1x this reproduces the engine's net P&L; at higher m it
+matches a real engine re-cost at *fixed* quantity. It is not a fresh
+``run_backtest`` call: a :class:`~research.src.backtest.BacktestResult` stores
+only closed trades, an equity curve and blocked entries, so entry resizing
+(the engine sizes from the slipped fill) and any daily-loss gate changes that
+a full re-run could trigger cannot be reconstructed and are out of scope.
+
+The gate's ``slippage_multiplier`` from config is the multiplier whose stress
+row feeds ``acceptance_gate(doubled_slippage_expectancy=...)``: callers must
+pass that row's expectancy (2x under the pinned config), never the 3x row.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -43,6 +42,7 @@ import pandas as pd
 import yaml
 
 from research.src.backtest import BacktestResult
+from research.src.costs import CostModel, slippage_price, trade_cost
 from research.src.metrics import compute_metrics
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "pipeline.yaml"
@@ -59,7 +59,6 @@ SENSITIVITY_COLUMNS: tuple[str, ...] = (
     "fragile",
 )
 DOMINANCE_THRESHOLD = 0.5
-BPS_DENOMINATOR = 10_000.0
 
 
 @lru_cache(maxsize=1)
@@ -67,6 +66,19 @@ def _config() -> dict[str, Any]:
     """Load the pinned pipeline config once (same pattern as Stage 1)."""
     with CONFIG_PATH.open(encoding="utf-8") as handle:
         return yaml.safe_load(handle)
+
+
+def _gate_multiplier() -> float:
+    """The pinned ``gate.slippage_multiplier`` (2 in the committed config)."""
+    return float(_config()["gate"]["slippage_multiplier"])
+
+
+def _first_metric(metrics: Mapping[str, float | int], *keys: str) -> object:
+    """First present key, so both report and raw metrics vocabularies work."""
+    for key in keys:
+        if key in metrics:
+            return metrics[key]
+    return None
 
 
 def _as_float(value: object) -> float:
@@ -151,15 +163,18 @@ def acceptance_gate(
 ) -> tuple[bool, list[str]]:
     """Apply the five pinned OOS acceptance conditions.
 
-    ``oos_metrics`` uses the report keys ``oos_trades``, ``profit_factor`` and
-    ``max_drawdown_pct`` (percent, already converted by the caller: see module
-    docstring). ``ci_low`` is the lower bound of the 95% confidence interval on
-    OOS expectancy -- it must be strictly greater than zero, so the interval
-    excludes zero. ``doubled_slippage_expectancy`` is the net expectancy after
-    doubling slippage/spread and must also be strictly positive. Thresholds come
-    from ``config["gate"]``: ``min_oos_trades``, ``min_profit_factor`` and
-    ``max_drawdown_pct``. The multiplier itself is consumed by
-    :func:`cost_stress_test`, not re-applied here.
+    ``oos_metrics`` accepts either the report spelling (``oos_trades``,
+    ``max_drawdown_pct``) or the raw :func:`~research.src.metrics.compute_metrics`
+    spelling (``total_trades``, ``max_drawdown``); ``profit_factor`` is the same
+    in both. The drawdown value is already a percent -- see module docstring --
+    and the report spelling wins if both are supplied. ``ci_low`` is the lower
+    bound of the 95% confidence interval on OOS expectancy -- it must be
+    strictly greater than zero, so the interval excludes zero.
+    ``doubled_slippage_expectancy`` must be the expectancy from the
+    ``gate.slippage_multiplier`` row of :func:`cost_stress_test` (2x under the
+    pinned config) and must also be strictly positive. Thresholds come from
+    ``config["gate"]``: ``min_oos_trades``, ``min_profit_factor`` and
+    ``max_drawdown_pct``.
 
     Returns ``(passed, failed_reasons)``; an empty reason list means all five
     conditions hold. Missing/NaN inputs fail the corresponding condition, while
@@ -170,9 +185,10 @@ def acceptance_gate(
     min_profit_factor = float(gate["min_profit_factor"])
     max_drawdown = float(gate["max_drawdown_pct"])
 
-    trades = _as_float(oos_metrics.get("oos_trades"))
+    multiplier = _gate_multiplier()
+    trades = _as_float(_first_metric(oos_metrics, "oos_trades", "total_trades"))
     profit_factor = _as_float(oos_metrics.get("profit_factor"))
-    drawdown = _as_float(oos_metrics.get("max_drawdown_pct"))
+    drawdown = _as_float(_first_metric(oos_metrics, "max_drawdown_pct", "max_drawdown"))
     ci = _as_float(ci_low)
     doubled = _as_float(doubled_slippage_expectancy)
 
@@ -186,7 +202,7 @@ def acceptance_gate(
     if not math.isfinite(ci) or ci <= 0.0:
         reasons.append(f"95% CI on expectancy includes zero (ci_low={ci})")
     if not math.isfinite(doubled) or doubled <= 0.0:
-        reasons.append(f"expectancy with doubled slippage {doubled} is not positive")
+        reasons.append(f"doubled slippage ({multiplier:g}x) expectancy {doubled} is not positive")
     return not reasons, reasons
 
 
@@ -198,13 +214,13 @@ def parameter_sensitivity(results_by_params: Mapping[str, BacktestResult]) -> pd
     taken verbatim from :func:`~research.src.metrics.compute_metrics`, including
     the explicit ``max_drawdown`` (percent) -> ``max_drawdown_pct`` rename.
 
-    ``dominance_share`` is a level's positive expectancy divided by the sum of
-    positive expectancies across all levels. A level is ``fragile`` when it
-    holds more than half of that total: the edge then rests on one parameter
-    level rather than a robust surface. Any ``True`` in the column means the
-    parameter sweep is fragile; balanced levels with equal positive expectancy
-    are not flagged. Levels with zero/negative expectancy contribute no profit
-    and can never be flagged.
+    ``dominance_share`` is a level's positive **profit contribution**
+    (``expectancy * total_trades``, in rupees) divided by the sum of positive
+    contributions across all levels. A level is ``fragile`` when it holds more
+    than half of that total: the edge then rests on one parameter level rather
+    than a robust surface. Any ``True`` in the column means the parameter sweep
+    is fragile; balanced levels with equal contributions are not flagged.
+    Levels with zero/negative contribution make no profit and cannot be flagged.
     """
     rows: list[dict[str, Any]] = []
     for params, result in results_by_params.items():
@@ -224,41 +240,59 @@ def parameter_sensitivity(results_by_params: Mapping[str, BacktestResult]) -> pd
     if frame.empty:
         return frame
 
-    expectancy = pd.to_numeric(frame["expectancy"], errors="coerce").fillna(0.0).clip(lower=0.0)
-    total_positive = float(expectancy.sum())
+    expectancy = pd.to_numeric(frame["expectancy"], errors="coerce").fillna(0.0)
+    trades = pd.to_numeric(frame["total_trades"], errors="coerce").fillna(0.0)
+    contribution = (expectancy * trades).clip(lower=0.0)
+    total_positive = float(contribution.sum())
     if total_positive > 0:
-        share = expectancy / total_positive
+        share = contribution / total_positive
         frame["dominance_share"] = share
         frame["fragile"] = share > DOMINANCE_THRESHOLD
     return frame
 
 
-def cost_stress_test(result: BacktestResult, multipliers: Sequence[float]) -> pd.DataFrame:
+def cost_stress_test(
+    result: BacktestResult, multipliers: Sequence[float] | None = None
+) -> pd.DataFrame:
     """Net expectancy with slippage+spread scaled by each multiplier.
 
-    Rows are in the caller's multiplier order (typically 1x, 2x, 3x, with 2x
-    being the gate's ``slippage_multiplier``). The 1x row equals the base
-    ``compute_metrics(result)["expectancy"]`` exactly. See the module docstring
-    for why this is an analytic re-cost at fixed quantity/fees rather than a
-    full ``run_backtest`` replay, and what that does not capture.
+    Rows follow the caller's multiplier order. Passing ``None`` uses the pinned
+    ``(1.0, gate.slippage_multiplier, 3.0)`` row set; an explicit sequence keeps
+    the brief's 1x/2x/3x behaviour. Fills come from ``slippage_price`` with the
+    slippage/spread rates multiplied by m, and fees are recomputed by
+    ``trade_cost`` on those filled prices (not held at their recorded 1x
+    values). At 1x the re-cost reproduces the engine's net P&L on real output;
+    quantity is held fixed, and the module docstring states what a full
+    ``run_backtest`` replay would additionally change.
     """
-    costs = _config()["costs"]
-    factor = (float(costs["slippage_bps"]) + float(costs["spread_bps"])) / BPS_DENOMINATOR
-
-    base_net = np.asarray([float(trade.pnl_net) for trade in result.trades], dtype=float)
-    drag = np.asarray(
-        [
-            factor
-            * (abs(float(trade.price)) + abs(float(trade.exit_price)))
-            * abs(int(trade.quantity))
-            for trade in result.trades
-        ],
-        dtype=float,
-    )
+    model = CostModel.from_config(_config())
+    values = (1.0, _gate_multiplier(), 3.0) if multipliers is None else multipliers
 
     rows: list[dict[str, float]] = []
-    for multiplier in multipliers:
+    for multiplier in values:
         scaled = float(multiplier)
-        expectancy = float(np.mean(base_net - (scaled - 1.0) * drag)) if len(base_net) else math.nan
+        stressed = replace(
+            model,
+            slippage_bps=model.slippage_bps * scaled,
+            spread_bps=model.spread_bps * scaled,
+        )
+        nets: list[float] = []
+        for trade in result.trades:
+            short = str(trade.direction).lower() == "short"
+            entry_side = "sell" if short else "buy"
+            exit_side = "buy" if short else "sell"
+            quantity = int(trade.quantity)
+            entry_fill = slippage_price(stressed, float(trade.price), entry_side)
+            exit_fill = slippage_price(stressed, float(trade.exit_price), exit_side)
+            price_pnl = (
+                (entry_fill - exit_fill) * quantity
+                if short
+                else (exit_fill - entry_fill) * quantity
+            )
+            fees = trade_cost(stressed, entry_side, entry_fill, quantity) + trade_cost(
+                stressed, exit_side, exit_fill, quantity
+            )
+            nets.append(price_pnl - fees)
+        expectancy = float(np.mean(nets)) if nets else math.nan
         rows.append({"multiplier": scaled, "expectancy": expectancy})
     return pd.DataFrame(rows, columns=list(STRESS_COLUMNS))
