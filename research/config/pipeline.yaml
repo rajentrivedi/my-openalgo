@@ -29,3 +29,18 @@ threshold_bands:
 shortlist:
   max_families: 6
   max_param_sets_per_family: 4
+
+# NSE equity intraday transaction-cost rates. Values were looked up from the
+# broker tariff pages cited in research/docs/cost_model.md (accessed 2026-11-29).
+# All *_pct fields are decimal fractions of turnover; *_bps are basis points.
+# slippage_bps/spread_bps are execution-friction MODEL ASSUMPTIONS, not tariffs.
+costs:
+  brokerage_per_order: 20        # Zerodha/Upstox flat Rs 20 per executed order
+  brokerage_pct: 0.0003          # Zerodha 0.03% intraday equity (Upstox lists 0.1%)
+  stt_intraday_pct: 0.00025      # STT equity intraday 0.025% (tariff: sell side)
+  exchange_txn_pct: 0.0000307    # NSE equity 0.00307% from 2026-03-01
+  gst_pct: 0.18                  # GST on brokerage + exchange txn + SEBI charge
+  sebi_pct: 0.000001             # SEBI Rs 10/crore == 1e-6 of turnover
+  stamp_duty_buy_pct: 0.00003    # intraday stamp duty 0.003% on buy side
+  slippage_bps: 5                # MODEL ASSUMPTION (not a tariff)
+  spread_bps: 2                  # MODEL ASSUMPTION (not a tariff)
