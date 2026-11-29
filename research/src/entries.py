@@ -93,24 +93,39 @@ class _Context:
         return [j for j in range(index) if self.eligible[j]]
 
 
-_Trigger = Callable[[_Context, int, float], bool]
+_Trigger = Callable[[_Context, int], bool]
 
 
-def _breakout_distance_ok(context: _Context, fill_price: float, level: float) -> bool:
+def _breakout_distance_ok(context: _Context, index: int, level: float) -> bool:
+    """Distance is measured from the trigger-bar close, never the fill."""
     maximum = context.rule.get("max_distance_from_breakout_pct")
     if maximum is None or float(maximum) <= 0:
         return True
     if level == 0:
         return False
-    return abs(fill_price - level) / abs(level) <= float(maximum) / 100.0
+    close = float(context.closes.iloc[index])
+    return abs(close - level) / abs(level) <= float(maximum) / 100.0
 
 
-def _vwap_distance_ok(context: _Context, index: int, fill_price: float) -> bool:
+def _vwap_distance_ok(context: _Context, index: int) -> bool:
+    """Distance is measured from the trigger-bar close against trigger-bar VWAP."""
     vwap = context.vwap.iloc[index]
     maximum = context.rule.get("max_distance_from_vwap_pct")
     if maximum is None or float(maximum) <= 0 or not np.isfinite(vwap) or vwap == 0:
         return True
-    return abs(fill_price - vwap) / abs(vwap) <= float(maximum) / 100.0
+    close = float(context.closes.iloc[index])
+    return abs(close - vwap) / abs(vwap) <= float(maximum) / 100.0
+
+
+def _vwap_side_ok(context: _Context, index: int) -> bool:
+    """Apply ``vwap_required`` uniformly: close above VWAP long, below short."""
+    if not context.rule.get("vwap_required"):
+        return True
+    vwap = float(context.vwap.iloc[index])
+    if not np.isfinite(vwap):
+        return False
+    close = float(context.closes.iloc[index])
+    return close > vwap if context.direction == "long" else close < vwap
 
 
 def _volume_ok(context: _Context, index: int) -> bool:
@@ -126,7 +141,7 @@ def _volume_ok(context: _Context, index: int) -> bool:
     return float(context.bars["volume"].iloc[index]) >= float(multiple) * average
 
 
-def _trigger_orb(context: _Context, index: int, fill_price: float) -> bool:
+def _trigger_orb(context: _Context, index: int) -> bool:
     """Close breaks the static opening-range level."""
     close = float(context.closes.iloc[index])
     if context.direction == "long":
@@ -137,12 +152,11 @@ def _trigger_orb(context: _Context, index: int, fill_price: float) -> bool:
         if close >= context.orb_low:
             return False
         level = context.orb_low
-    return _breakout_distance_ok(context, fill_price, level)
+    return _vwap_side_ok(context, index) and _breakout_distance_ok(context, index, level)
 
 
-def _trigger_momentum(context: _Context, index: int, fill_price: float) -> bool:
+def _trigger_momentum(context: _Context, index: int) -> bool:
     """Close continues in the direction of the prior close and trend."""
-    del fill_price
     prior = context.prior_eligible(index)
     if not prior:
         return False
@@ -152,25 +166,19 @@ def _trigger_momentum(context: _Context, index: int, fill_price: float) -> bool:
     ema = float(context.ema.iloc[index])
     previous_ema = float(context.ema.iloc[previous])
     trend_up = np.isfinite(ema) and np.isfinite(previous_ema) and ema > previous_ema
-    vwap = float(context.vwap.iloc[index])
 
     if context.direction == "long":
         if close <= previous_close or (np.isfinite(ema) and not trend_up):
             return False
-        if context.rule.get("vwap_required") and (not np.isfinite(vwap) or close <= vwap):
-            return False
-        return True
+        return _vwap_side_ok(context, index)
 
     if close >= previous_close or (np.isfinite(ema) and trend_up):
         return False
-    if context.rule.get("vwap_required") and (not np.isfinite(vwap) or close >= vwap):
-        return False
-    return True
+    return _vwap_side_ok(context, index)
 
 
-def _trigger_vwap_reclaim(context: _Context, index: int, fill_price: float) -> bool:
+def _trigger_vwap_reclaim(context: _Context, index: int) -> bool:
     """Close crosses VWAP: above for a long reclaim, below for a short reversal."""
-    del fill_price
     prior = context.prior_eligible(index)
     if not prior:
         return False
@@ -181,14 +189,15 @@ def _trigger_vwap_reclaim(context: _Context, index: int, fill_price: float) -> b
         return False
     close = float(context.closes.iloc[index])
     previous_close = float(context.closes.iloc[previous])
+    if not _vwap_side_ok(context, index):
+        return False
     if context.direction == "long":
         return close > vwap and previous_close <= previous_vwap
     return close < vwap and previous_close >= previous_vwap
 
 
-def _trigger_ema_pullback(context: _Context, index: int, fill_price: float) -> bool:
+def _trigger_ema_pullback(context: _Context, index: int) -> bool:
     """Close reclaims its EMA after the prior bar closed on the other side."""
-    del fill_price
     prior = context.prior_eligible(index)
     if not prior:
         return False
@@ -199,21 +208,16 @@ def _trigger_ema_pullback(context: _Context, index: int, fill_price: float) -> b
         return False
     close = float(context.closes.iloc[index])
     previous_close = float(context.closes.iloc[previous])
-    vwap = float(context.vwap.iloc[index])
     if context.direction == "long":
         if not (previous_close <= previous_ema and close > ema):
             return False
-        if context.rule.get("vwap_required") and (not np.isfinite(vwap) or close <= vwap):
-            return False
-        return True
+        return _vwap_side_ok(context, index)
     if not (previous_close >= previous_ema and close < ema):
         return False
-    if context.rule.get("vwap_required") and (not np.isfinite(vwap) or close >= vwap):
-        return False
-    return True
+    return _vwap_side_ok(context, index)
 
 
-def _trigger_failed_breakout(context: _Context, index: int, fill_price: float) -> bool:
+def _trigger_failed_breakout(context: _Context, index: int) -> bool:
     """A prior bar broke the range; this close fails back through that level."""
     prior = context.prior_eligible(index)
     if not prior:
@@ -228,7 +232,7 @@ def _trigger_failed_breakout(context: _Context, index: int, fill_price: float) -
         if not bool((prior_closes > context.orb_high).any()) or close >= context.orb_high:
             return False
         level = context.orb_high
-    return _breakout_distance_ok(context, fill_price, level)
+    return _vwap_side_ok(context, index) and _breakout_distance_ok(context, index, level)
 
 
 _TRIGGERS: dict[str, _Trigger] = {
@@ -329,9 +333,10 @@ def generate_entry(signal: pd.Series, bars: pd.DataFrame, rule: Mapping[str, Any
             continue
         if not _volume_ok(context, index):
             continue
-        if not _vwap_distance_ok(context, index, fill_price):
+        # Trigger-side gates: only the trigger bar's close and VWAP decide firing.
+        if not _vwap_distance_ok(context, index):
             continue
-        if not trigger(context, index, fill_price):
+        if not trigger(context, index):
             continue
         risk = _risk(context, index, fill_price)
         if not np.isfinite(risk) or risk <= 0:

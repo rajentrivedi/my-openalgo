@@ -93,6 +93,17 @@ def _frame(closes: list[float], volume: float = 1000.0) -> pd.DataFrame:
     )
 
 
+def _frame_with_gap(closes: list[float], gap_index: int, gap_open: float) -> pd.DataFrame:
+    """Build bars whose next-bucket open gaps far from the trigger-bar close."""
+    frame = _frame(closes)
+    columns = frame.columns
+    close = frame.iloc[gap_index]["close"]
+    frame.iloc[gap_index, columns.get_loc("open")] = gap_open
+    frame.iloc[gap_index, columns.get_loc("high")] = max(gap_open, close) + 0.5
+    frame.iloc[gap_index, columns.get_loc("low")] = min(gap_open, close) - 0.5
+    return frame
+
+
 def _rise() -> list[float]:
     return np.linspace(100, 190, 90).round(2).tolist()
 
@@ -208,6 +219,67 @@ def test_5m_trigger_never_uses_pre_signal_bar():
     closes = [100.0, 101.0, 102.0, 103.0, 104.0] + [106.0] * 5 + [104.0] * 80
     entry, _, _ = _entry("orb_5", closes)
     assert entry is None
+
+
+# --- trigger-side gates must not depend on the fill bar ----------------------
+
+
+def test_vwap_distance_filter_uses_trigger_close_not_fill_open():
+    # The trigger close (100.29) is within 0.5% of trigger-bar VWAP (~100.15),
+    # but the fill open gaps to 200. Firing must be decided by the trigger bar.
+    closes = [100.0 + 0.01 * i for i in range(90)]
+    frame = _frame_with_gap(closes, gap_index=30, gap_open=200.0)
+    rule = dict(ENTRY_RULES["momentum_continuation"], max_distance_from_vwap_pct=0.5)
+    entry = generate_entry(_signal(frame), frame, rule)
+    assert entry is not None
+    assert entry.price == pytest.approx(200.0)
+
+
+def test_breakout_distance_filter_uses_trigger_close_not_fill_open():
+    # ORB high is 101.20; trigger close is 101.45 (within 1%) while the fill
+    # open gaps to 200. The next-bar open must not veto the entry.
+    closes = [100.0 + 0.05 * i for i in range(15)]
+    closes += [100.75 + 0.05 * i for i in range(15)]
+    closes += [101.45] * 60
+    frame = _frame_with_gap(closes, gap_index=30, gap_open=200.0)
+    rule = dict(ENTRY_RULES["orb_15"], max_distance_from_breakout_pct=1.0)
+    entry = generate_entry(_signal(frame), frame, rule)
+    assert entry is not None
+    assert entry.price == pytest.approx(200.0)
+
+
+def test_vwap_required_blocks_orb_and_failed_breakout_on_wrong_side():
+    # ORB long: price clears ORB high (100.50) at 101 but sits below VWAP
+    # (~111) because earlier bars carried very tall highs.
+    orb_frame = _frame([100.0] * 30 + [101.0] * 60)
+    orb_frame.iloc[15:30, orb_frame.columns.get_loc("high")] = 200.0
+    orb_rule = dict(ENTRY_RULES["orb_15"], vwap_required=True)
+    assert generate_entry(_signal(orb_frame), orb_frame, orb_rule) is None
+    assert (
+        generate_entry(_signal(orb_frame), orb_frame, dict(orb_rule, vwap_required=False))
+        is not None
+    )
+
+    # Failed-breakout short: price fails back below ORB high (100.50) at 100
+    # but remains above VWAP (~90), so a short must be refused.
+    failed_frame = _frame([100.0] * 15 + [102.0] * 15 + [100.0] * 60)
+    failed_frame.iloc[15:30, failed_frame.columns.get_loc("low")] = 1.0
+    short_rule = dict(ENTRY_RULES["failed_breakout_short"], vwap_required=True)
+    assert generate_entry(_signal(failed_frame), failed_frame, short_rule) is None
+    assert (
+        generate_entry(_signal(failed_frame), failed_frame, dict(short_rule, vwap_required=False))
+        is not None
+    )
+
+
+def test_vwap_required_allows_correct_side_orb_and_failed_breakout():
+    rise_frame = _frame(_rise())
+    orb_rule = dict(ENTRY_RULES["orb_15"], vwap_required=True)
+    assert generate_entry(_signal(rise_frame), rise_frame, orb_rule) is not None
+
+    spike_frame = _frame(_spike())
+    short_rule = dict(ENTRY_RULES["failed_breakout_short"], vwap_required=True)
+    assert generate_entry(_signal(spike_frame), spike_frame, short_rule) is not None
 
 
 @pytest.mark.parametrize(
