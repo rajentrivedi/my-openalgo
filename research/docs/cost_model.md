@@ -32,9 +32,9 @@ source.
 
 | Field | Stored value | Tariff expression | Source | Notes |
 |---|---|---|---|---|
-| `brokerage_per_order` | `20` | ₹20 per executed order | Zerodha, Upstox | Flat fee; see additive convention below. |
+| `brokerage_per_order` | `20` | ₹20 per executed order | Zerodha, Upstox | Flat cap; charged only when lower than the percentage. |
 | `brokerage_pct` | `0.0003` | 0.03% of turnover | Zerodha | Upstox lists 0.1%; Zerodha's lower rate is used. |
-| `stt_intraday_pct` | `0.00025` | 0.025% of turnover | Zerodha, Upstox | Tariff applies on sell side; model applies on both legs (see below). |
+| `stt_intraday_pct` | `0.00025` | 0.025% of turnover | Zerodha, Upstox | Charged on the sell side only, per the cited tariff. |
 | `exchange_txn_pct` | `0.0000307` | NSE 0.00307% of turnover | Zerodha, Upstox (eff. 2026-03-01) | IPFT folded into transaction charges per Upstox. |
 | `gst_pct` | `0.18` | 18% of the taxable fee base | Zerodha, Upstox | Base = brokerage + exchange txn + SEBI charge. |
 | `sebi_pct` | `0.000001` | ₹10/crore = 10/10,000,000 | Zerodha, Upstox | Decimal fraction of turnover. |
@@ -52,27 +52,24 @@ rate; neither is a production value.
 
 ## Modelling conventions (and why)
 
-1. **Brokerage is additive.** `brokerage_per_order + brokerage_pct * turnover`.
-   The tariff reads "0.03% or ₹20, whichever is lower", but the briefed test
-   asserts a cost ≥ ₹20 at a turnover where 0.03% is only ₹3, so the flat fee
-   and the percentage are both charged. This overstates retail brokerage and
-   is conservative for backtesting; it is not the literal tariff rule.
+1. **Brokerage follows the cited tariff.** `min(brokerage_per_order,
+   brokerage_pct * turnover)` — "0.03% or ₹20 per executed order, whichever is
+   lower". No additive flat-plus-percentage simplification remains.
 2. **GST base** is brokerage + exchange transaction charge + SEBI charge,
    following Zerodha's wording. IPFT is not added separately because Upstox
    reports it as combined with transaction charges.
-3. **STT on both legs.** Both cited tariff pages say intraday STT is charged
-   only on the sell side. The brief, however, requires
-   `trade_cost(buy) > trade_cost(sell)` for a fixture with buy-side stamp duty
-   0.015% and STT 0.025% — impossible under sell-side-only STT (the sell leg
-   would dearer by 0.01% of turnover). To honour the authoritative test, this
-   model charges `stt_intraday_pct` on **both** buy and sell executions. This
-   overstates total round-trip cost by STT on the buy leg and reverses the
-   real-world buy/sell ordering; see Concerns in the task report. Buy/sell
-   asymmetry is still explicit: only the buy leg pays stamp duty.
-4. **Slippage is adverse on both sides.** `slippage_price` adds slippage and
-   the full spread, then raises the price for a long entry and lowers it for a
-   short entry. No direction gets a favourable fill. A long costs
-   `price * (1 + (slippage_bps + spread_bps)/10000)`, a short receives
-   `price * (1 - (slippage_bps + spread_bps)/10000)`.
+3. **STT on the sell side only.** Intraday STT is charged on the sell execution;
+   stamp duty is charged on the buy execution only. Buy/sell asymmetry is
+   therefore explicit and tariff-correct: with the production rates the sell
+   leg is dearer because 0.025% STT exceeds 0.003% buy-side stamp duty. The
+   original brief's `buy > sell` assertion was amended by controller ruling.
+4. **`direction` is the order side, and slippage is always adverse.**
+   `slippage_price` adds slippage and the full quoted spread, then raises the
+   price for a buy-like order (`"buy"`/`"long"`) and lowers it for a sell-like
+   order (`"sell"`/`"short"`). A buy fills at
+   `price * (1 + (slippage_bps + spread_bps)/10000)`, a sell at
+   `price * (1 - (slippage_bps + spread_bps)/10000)`. Exits must pass the exit
+   order's side — `"sell"` for a long exit, `"buy"` for a short cover — so
+   exits are adverse too, not just entries. No side gets a favourable fill.
 5. **Missing rates fail loudly.** `CostModel.from_config` raises `ValueError`
    rather than substituting a remembered default.
