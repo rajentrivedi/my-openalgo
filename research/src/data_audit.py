@@ -256,7 +256,12 @@ def audit_sessions(
             "missing_session",
             "error",
             len(empty_sessions),
-            _example_detail(len(empty_sessions), total, "sessions have zero bars", empty_sessions),
+            _example_detail(
+                len(empty_sessions),
+                total,
+                "sessions have zero bars",
+                ", ".join(empty_sessions[:5]),
+            ),
         ),
         _finding(
             "incomplete_session",
@@ -272,7 +277,10 @@ def audit_sessions(
             "warning",
             len(long_sessions),
             _example_detail(
-                len(long_sessions), total, f"sessions exceed {expected_bars} bars", long_sessions
+                len(long_sessions),
+                total,
+                f"sessions exceed {expected_bars} bars",
+                _session_examples(long_sessions, reverse=True),
             ),
         ),
         _finding(
@@ -402,9 +410,11 @@ def _key_examples(keys: pd.DataFrame, limit: int = 5) -> str:
     )
 
 
-def _session_examples(sessions: list[tuple[str, str, int]], limit: int = 5) -> str:
-    worst = sorted(sessions, key=lambda item: item[2])
-    return ", ".join(f"{symbol} {date} ({count} bars)" for symbol, date, count in worst[:limit])
+def _session_examples(
+    sessions: list[tuple[str, str, int]], limit: int = 5, reverse: bool = False
+) -> str:
+    ordered = sorted(sessions, key=lambda item: item[2], reverse=reverse)
+    return ", ".join(f"{symbol} {date} ({count} bars)" for symbol, date, count in ordered[:limit])
 
 
 def _jump_examples(sessions: list[tuple[str, str, float]], limit: int = 5) -> str:
@@ -412,10 +422,10 @@ def _jump_examples(sessions: list[tuple[str, str, float]], limit: int = 5) -> st
     return ", ".join(f"{symbol} {date} ({jump:.1%})" for symbol, date, jump in worst[:limit])
 
 
-def _example_detail(count: int, total: int, text: str, examples: list[str]) -> str:
+def _example_detail(count: int, total: int, text: str, examples: str) -> str:
     if not count:
         return f"0/{total} {text}"
-    return f"{count}/{total} {text}. Examples: {', '.join(examples[:5])}"
+    return f"{count}/{total} {text}. Examples: {examples}"
 
 
 def _price_field_finding(df: pd.DataFrame) -> dict[str, object]:

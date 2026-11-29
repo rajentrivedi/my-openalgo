@@ -89,6 +89,20 @@ def test_audit_scanner_never_mutates_input_and_flags_band_violation():
     assert "2.0" in band.detail and "2.999" in band.detail
 
 
+@pytest.mark.parametrize(
+    ("chg_pct", "flagged"),
+    [(2.0, False), (2.999, False), (2.9990001, True), (1.999, True)],
+)
+def test_chg_pct_band_boundaries_are_inclusive(chg_pct: float, flagged: bool):
+    ltp = 100.0 * (1.0 + chg_pct / 100.0)
+    df = _scanner_frame(chg_pct=[chg_pct], ltp=[ltp], prev_close=[100.0])
+
+    findings = audit_scanner(df).set_index("check")
+
+    assert findings.loc["chg_pct_out_of_band"].rows_affected == (1 if flagged else 0)
+    assert findings.loc["price_field_invariants"].rows_affected == 0
+
+
 def test_audit_scanner_flags_duplicates_nulls_and_price_invariants():
     df = pd.concat(
         [_scanner_frame(), _scanner_frame(rsi14_15m=[float("nan")], ltp=[0.0])],
@@ -164,6 +178,20 @@ def test_audit_sessions_counts_affected_sessions_not_bars():
     assert findings.loc["incomplete_session"].rows_affected == 1
     assert findings.loc["incomplete_session"].detail.startswith("1/2 sessions")
     assert findings.loc["missing_minutes"].rows_affected == 372
+
+
+def test_audit_sessions_flags_excess_bars_without_type_error():
+    idx = pd.date_range("2026-01-01 09:15", periods=5, freq="min", tz="Asia/Kolkata")
+    bars = pd.DataFrame(
+        {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 10.0},
+        index=idx,
+    )
+
+    findings = audit_sessions({("X", "2026-01-01"): bars}, expected_bars=3).set_index("check")
+
+    assert findings.loc["excess_bars"].rows_affected == 1
+    assert "5 bars" in findings.loc["excess_bars"].detail
+    assert findings.loc["incomplete_session"].rows_affected == 0
 
 
 def test_prev_volume_consistency_compares_both_interpretations():
