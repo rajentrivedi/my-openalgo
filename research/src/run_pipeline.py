@@ -502,7 +502,8 @@ def evaluate_shortlist(
     for candidate in shortlist:
         rule_name = str(candidate["rule"])
         exit_name = str(candidate["exit_spec"])
-        name = f"{rule_name}|{exit_name}"
+        # A markdown-safe label: literal pipes would split the report tables.
+        name = f"{rule_name} :: {exit_name}"
         val_result = _run_exit(
             validation_entries[rule_name], validation_sessions, config, exit_name
         )
