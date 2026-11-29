@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -214,16 +215,17 @@ def test_timestampless_bar_falls_back_to_entry_timestamp():
     assert event is not None and event.timestamp == _entry().timestamp
 
 
-# --- next-bar-open and EOD exits --------------------------------------------
+# --- deferred-fill and EOD exits ---------------------------------------------
 
 
-def test_time_exit_fills_at_bar_open():
+def test_time_exit_defers_fill_to_next_bar_open():
     before = _bar(open_=101.0, high=101.8, low=100.5, close=101.5, when="2026-01-01 09:59")
     assert evaluate_exit(_entry(), before, {"time_exit": 30}) is None
 
-    due = _bar(open_=101.0, high=101.8, low=100.5, close=101.5, when="2026-01-01 10:00")
-    event = evaluate_exit(_entry(), due, {"time_exit": 30})
-    assert event is not None and event.reason == "time_exit" and event.price == 101.0
+    signal = _bar(open_=101.0, high=101.8, low=100.5, close=101.5, when="2026-01-01 10:00")
+    event = evaluate_exit(_entry(), signal, {"time_exit": 30})
+    assert event is not None and event.reason == "time_exit"
+    assert np.isnan(event.price)
     assert event.timestamp == pd.Timestamp("2026-01-01 10:00", tz=IST)
 
 
@@ -237,29 +239,63 @@ def test_eod_exit_fills_at_1529_close():
     assert event.timestamp == pd.Timestamp("2026-01-01 15:29", tz=IST)
 
 
-def test_ema_exit_fills_at_open_in_both_directions():
+def test_ema_exit_defers_fill_in_both_directions():
     long_bar = _bar(
         open_=99.5, high=100.0, low=99.2, close=98.0, ema9=99.0, when="2026-01-01 10:00"
     )
     event = evaluate_exit(_entry(), long_bar, {"ema_exit_period": 9})
-    assert event is not None and event.reason == "ema_exit" and event.price == 99.5
+    assert event is not None and event.reason == "ema_exit" and np.isnan(event.price)
+    assert event.timestamp == pd.Timestamp("2026-01-01 10:00", tz=IST)
 
     short_bar = _bar(
         open_=100.5, high=100.9, low=99.5, close=100.8, ema9=100.0, when="2026-01-01 10:00"
     )
     event = evaluate_exit(_short_entry(), short_bar, {"ema_exit_period": 9})
-    assert event is not None and event.reason == "ema_exit" and event.price == 100.5
+    assert event is not None and event.reason == "ema_exit" and np.isnan(event.price)
 
 
-def test_vwap_loss_exit_fills_at_open_only_on_the_losing_side_of_vwap():
+def test_vwap_loss_exit_defers_fill_only_on_losing_side_of_vwap():
     losing = _bar(open_=99.8, high=100.2, low=99.5, close=99.0, vwap=100.5, when="2026-01-01 10:00")
     event = evaluate_exit(_entry(), losing, {"vwap_loss_exit": True})
-    assert event is not None and event.reason == "vwap_exit" and event.price == 99.8
+    assert event is not None and event.reason == "vwap_exit" and np.isnan(event.price)
+    assert event.timestamp == pd.Timestamp("2026-01-01 10:00", tz=IST)
 
     above_vwap = _bar(
         open_=99.8, high=100.2, low=99.5, close=99.5, vwap=98.0, when="2026-01-01 10:00"
     )
     assert evaluate_exit(_entry(), above_vwap, {"vwap_loss_exit": True}) is None
+
+
+def test_vwap_loss_boolean_true_has_no_minimum_loss_threshold():
+    shallow = _bar(
+        open_=99.8, high=100.2, low=99.4, close=99.5, vwap=100.5, when="2026-01-01 10:00"
+    )
+    event = evaluate_exit(_entry(), shallow, {"vwap_loss_exit": True})
+    assert event is not None and event.reason == "vwap_exit" and np.isnan(event.price)
+    # A numeric 1% threshold must not fire on a 0.5% losing-side move.
+    assert evaluate_exit(_entry(), shallow, {"vwap_loss_exit": 1.0}) is None
+
+
+def test_vwap_loss_numeric_threshold_requires_minimum_loss():
+    wide_stop = Entry(
+        "id",
+        "X",
+        "2026-01-01",
+        "long",
+        "r",
+        pd.Timestamp("2026-01-01 09:30", tz=IST),
+        100.0,
+        97.0,
+        102.0,
+    )
+    shallow = _bar(
+        open_=99.8, high=100.2, low=99.4, close=99.5, vwap=100.5, when="2026-01-01 10:00"
+    )
+    assert evaluate_exit(wide_stop, shallow, {"vwap_loss_exit": 1.0}) is None
+
+    deep = _bar(open_=99.0, high=100.2, low=98.7, close=98.8, vwap=100.5, when="2026-01-01 10:00")
+    event = evaluate_exit(wide_stop, deep, {"vwap_loss_exit": 1.0})
+    assert event is not None and event.reason == "vwap_exit" and np.isnan(event.price)
 
 
 def test_no_slippage_or_fees_applied_to_exit_fill():

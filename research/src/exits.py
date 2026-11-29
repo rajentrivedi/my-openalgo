@@ -1,12 +1,17 @@
 """Deterministic intraday exit rules.
 
 ``evaluate_exit`` inspects one bar of a session and returns the first exit that
-would be filled on that bar, or ``None``. Stops and targets are filled at their
-trigger price inside the bar; when both are touched by the same bar the stop
-wins (the conservative ordering mandated by the research plan). Time, EMA and
-VWAP exits are signalled by the supplied bar and filled at that bar's open —
-callers pass the bar whose open is the *next* open after the signal bar. The EOD
-exit is the exception: it is filled at the 15:29 close.
+would be triggered on that bar, or ``None``. Stops and targets are filled at
+their trigger price inside the bar; when both are touched by the same bar the
+stop wins (the conservative ordering mandated by the research plan). The EOD
+exit is filled at the 15:29 close.
+
+The single-bar, three-argument signature cannot see the next bar's open, so
+time, EMA and VWAP exits are *signals*, not fills: ``evaluate_exit`` returns an
+``ExitEvent`` with ``price=float('nan')`` and the signal bar's timestamp. The NaN
+price is an explicit "fill deferred to engine" marker — the caller must evaluate
+on the signal bar and fill at the NEXT bar's open, never at the signal bar's own
+open (which would be look-ahead).
 
 Bars carry no state, so a trailing stop is anchored on the current close and may
 only tighten the inherited stop, never widen it. ``stop_pct`` is an explicit
@@ -129,10 +134,21 @@ def _trail_level(entry: Entry, spec: Mapping[str, Any], risk: float, close: floa
 
 
 def _vwap_loss(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> bool:
-    """True when price is on the losing side of both VWAP and the entry."""
+    """True when price is on the losing side of both VWAP and the entry.
+
+    ``True`` enables the exit with no minimum loss; a positive number is a
+    minimum loss percent; ``False``/``None`` disables the exit. A bare boolean
+    is never coerced to the numeric threshold 1.0.
+    """
     raw = spec.get("vwap_loss_exit")
-    if not raw:
+    if raw is False or raw is None:
         return False
+    if isinstance(raw, bool):
+        threshold = 0.0
+    else:
+        threshold = _finite(raw)
+        if not np.isfinite(threshold) or threshold <= 0:
+            threshold = 0.0
     vwap = _finite(bar.get("vwap"))
     close = _finite(bar.get("close"))
     price = _finite(entry.price)
@@ -148,16 +164,16 @@ def _vwap_loss(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> bool:
             return False
         loss_pct = (price - close) / abs(price) * 100.0
 
-    threshold = _finite(raw)
-    return not (np.isfinite(threshold) and threshold > 0 and loss_pct < threshold)
+    return loss_pct >= threshold
 
 
 def evaluate_exit(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> ExitEvent | None:
-    """Return the fill on ``bar`` for ``entry`` under ``spec``, or ``None``.
+    """Return the exit triggered on ``bar`` for ``entry`` under ``spec``.
 
     ``bar`` is a single tz-aware OHLCV row (a timestamp column is also accepted).
-    Stops/targets fill at their trigger price, stop first on a same-bar touch.
-    Time/EMA/VWAP signals fill at this bar's open; EOD at this bar's 15:29 close.
+    Stops/targets fill at their trigger price, stop first on a same-bar touch;
+    EOD fills at this bar's 15:29 close. Time/EMA/VWAP exits carry a NaN price:
+    the caller fills them at the NEXT bar's open, never at this bar's open.
     """
     if entry is None or bar is None or spec is None:
         return None
@@ -175,7 +191,6 @@ def evaluate_exit(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> Exit
 
     high = _finite(bar.get("high"))
     low = _finite(bar.get("low"))
-    open_price = _finite(bar.get("open"))
     close = _finite(bar.get("close"))
     risk = _risk(entry)
 
@@ -192,55 +207,55 @@ def evaluate_exit(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> Exit
         reason = "stop"
 
     price: float = _NAN
+    hit = False
+    deferred = False
     has_range = np.isfinite(high) and np.isfinite(low)
     if (
         np.isfinite(stop)
         and has_range
         and ((short and high >= stop) or (not short and low <= stop))
     ):
-        price = stop
+        hit, price = True, stop
     elif (
         np.isfinite(target)
         and has_range
         and ((short and low <= target) or (not short and high >= target))
     ):
-        reason = "target"
-        price = target
+        hit, price, reason = True, target, "target"
 
-    if not np.isfinite(price):
+    if not hit:
         # EOD square-off takes precedence over the other time-driven exits.
         if spec.get("eod_exit") and bar_time is not None:
             minute = bar_time.hour * 60 + bar_time.minute
             if minute >= EOD_MINUTE and np.isfinite(close):
-                reason, price = "eod", close
+                hit, price, reason = True, close, "eod"
 
-        if not np.isfinite(price):
+        if not hit:
             minutes = _finite(spec.get("time_exit"))
             if (
                 np.isfinite(minutes)
                 and minutes > 0
                 and bar_time is not None
                 and bar_time >= entry.timestamp + pd.Timedelta(minutes=minutes)
-                and np.isfinite(open_price)
             ):
-                reason, price = "time_exit", open_price
+                hit, reason, deferred = True, "time_exit", True
 
-        if not np.isfinite(price):
+        if not hit:
             period = spec.get("ema_exit_period")
             if period is not None:
                 ema = _finite(bar.get(f"ema{int(period)}"))
                 crossed = (short and np.isfinite(close) and close > ema) or (
                     not short and np.isfinite(close) and close < ema
                 )
-                if np.isfinite(ema) and crossed and np.isfinite(open_price):
-                    reason, price = "ema_exit", open_price
+                if np.isfinite(ema) and crossed:
+                    hit, reason, deferred = True, "ema_exit", True
 
-        if not np.isfinite(price) and _vwap_loss(entry, bar, spec) and np.isfinite(open_price):
-            reason, price = "vwap_exit", open_price
+        if not hit and _vwap_loss(entry, bar, spec):
+            hit, reason, deferred = True, "vwap_exit", True
 
-    if not np.isfinite(price):
+    if not hit:
         return None
-    return ExitEvent(reason=reason, price=float(price), timestamp=timestamp)
+    return ExitEvent(reason=reason, price=_NAN if deferred else float(price), timestamp=timestamp)
 
 
 class _ExitSpecs(dict[str, Mapping[str, Any]]):
