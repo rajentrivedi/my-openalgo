@@ -1,8 +1,8 @@
 """Markdown reports, chart PNGs and the run manifest for the research pipeline.
 
 All 16 deliverables of ``research/prompt.txt`` §13 are produced here or by the
-Task 2 data-quality writer that this module re-exports (it is deliberately not
-reimplemented)::
+Task 2 data-quality writer, which this module wraps only to prepend an
+EXPLORATORY status line (the audit itself is deliberately not reimplemented)::
 
     1  data quality / coverage   -> write_data_quality_report (Task 2)
     2  scanner behaviour         -> write_scanner_summary
@@ -68,7 +68,9 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
 from research.src.backtest import BacktestResult  # noqa: E402
-from research.src.data_audit import write_data_quality_report  # noqa: E402
+from research.src.data_audit import (  # noqa: E402
+    write_data_quality_report as _task2_write_data_quality_report,
+)
 from research.src.stage1_screen import STAGE1_LABEL  # noqa: E402
 
 __all__ = [
@@ -96,6 +98,7 @@ __all__ = [
 
 EXPLORATORY = "EXPLORATORY"
 VALIDATED = "VALIDATED"
+DATA_QUALITY_STATUS = "**Status: EXPLORATORY — data quality audit, not a strategy result**"
 RESEARCH_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = RESEARCH_ROOT.parent
 REPORTS_DIR = RESEARCH_ROOT / "reports"
@@ -252,7 +255,32 @@ def _gate_multiplier() -> float | None:
         return None
 
 
+def _finite_float(value: object) -> float | None:
+    """Numeric value only when finite; NaN/None/non-numeric fail the guard."""
+    if value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 # --- report writers ----------------------------------------------------------
+
+
+def write_data_quality_report(findings: pd.DataFrame, path: Path) -> None:
+    """Delegate to Task 2's writer, then label its output EXPLORATORY.
+
+    The audit logic and finding schema stay in ``research/src/data_audit.py``;
+    this wrapper only prepends a status line to the file Task 2 wrote so every
+    generated document carries an explicit EXPLORATORY / VALIDATED status.
+    """
+    path = Path(path)
+    _task2_write_data_quality_report(findings, path)
+    text = path.read_text(encoding="utf-8")
+    if DATA_QUALITY_STATUS not in text:
+        path.write_text(DATA_QUALITY_STATUS + "\n\n" + text, encoding="utf-8")
 
 
 def write_scanner_summary(buckets: pd.DataFrame, path: Path) -> None:
@@ -561,52 +589,79 @@ def _as_reasons(value: object) -> list[str]:
     return [_fmt(value)]
 
 
-def _gate_value(payload: Mapping[str, Any]) -> tuple[bool, list[str]]:
-    gate = payload.get("gate")
-    if isinstance(gate, Mapping):
-        passed = bool(gate.get("passed", gate.get("ok", False)))
-        reasons = _as_reasons(gate.get("reasons", gate.get("failed_reasons")))
-    elif isinstance(gate, (tuple, list)) and len(gate) == 2:
-        passed, reasons = bool(gate[0]), _as_reasons(gate[1])
-    else:
+def _gate_value(payload: object) -> tuple[bool, list[str]]:
+    """Parse a gate outcome from a mapping, a bare ``(bool, reasons)`` or a bool.
+
+    A non-empty sequence is never coerced to ``True``: only an explicit bool
+    flag in position 0 of a two-element tuple/list can report a pass. Anything
+    else fails closed with a reason.
+    """
+    if isinstance(payload, Mapping):
+        gate = payload.get("gate")
+        if gate is not None:
+            return _gate_value(gate)
+        keys = {"passed", "ok", "reasons", "failed_reasons"} & set(payload)
+        if not keys:
+            return False, ["no gate outcome supplied"]
         passed = bool(payload.get("passed", payload.get("ok", False)))
         reasons = _as_reasons(payload.get("reasons", payload.get("failed_reasons")))
-    return passed, reasons
+        return passed, reasons
+    if (
+        isinstance(payload, (tuple, list))
+        and len(payload) == 2
+        and isinstance(payload[0], (bool, np.bool_))
+    ):
+        return bool(payload[0]), _as_reasons(payload[1])
+    if isinstance(payload, (bool, np.bool_)):
+        return bool(payload), []
+    return False, [f"unrecognised gate outcome: {_fmt(payload)}"]
+
+
+def _is_gate_candidate(value: object) -> bool:
+    """Only explicit gate outcomes are candidates; evidence keys are not."""
+    if isinstance(value, (pd.DataFrame, pd.Series, str, bytes)):
+        return False
+    if isinstance(value, Mapping):
+        return bool({"gate", "passed", "ok", "reasons", "failed_reasons"} & set(value))
+    if isinstance(value, (tuple, list)):
+        return len(value) == 2 and isinstance(value[0], (bool, np.bool_))
+    return isinstance(value, (bool, np.bool_))
 
 
 def _outcomes(gate_results: object) -> list[tuple[str, bool, list[str], Mapping[str, Any]]]:
-    """Normalise single and per-candidate gate result shapes."""
+    """Normalise single, bare-tuple, list and per-candidate gate result shapes."""
     if isinstance(gate_results, Mapping):
-        if {"gate", "passed", "ok", "reasons"} & set(gate_results):
+        if {"gate", "passed", "ok", "reasons", "failed_reasons"} & set(gate_results):
             passed, reasons = _gate_value(gate_results)
             return [("strategy", passed, reasons, gate_results)]
         entries: list[tuple[str, bool, list[str], Mapping[str, Any]]] = []
         for name, value in gate_results.items():
             # Evidence keys (buckets, trades, monthly, ...) are not candidates;
-            # treating a DataFrame as a truthy gate would falsely validate it.
-            if isinstance(value, Mapping):
-                if {"gate", "passed", "ok", "reasons"} & set(value):
-                    passed, reasons = _gate_value(value)
-                    entries.append((str(name), passed, reasons, value))
-            elif (
-                isinstance(value, (tuple, list)) and len(value) == 2 and isinstance(value[0], bool)
-            ):
-                entries.append((str(name), bool(value[0]), _as_reasons(value[1]), {}))
-            elif isinstance(value, bool):
-                entries.append((str(name), value, [], {}))
+            # treating a non-empty sequence as a truthy gate would falsely
+            # validate, and treating it as a failed candidate would hide the
+            # evidence payload.
+            if not _is_gate_candidate(value):
+                continue
+            passed, reasons = _gate_value(value)
+            payload = value if isinstance(value, Mapping) else {}
+            entries.append((str(name), passed, reasons, payload))
         if entries:
             return entries
         passed, reasons = _gate_value(gate_results)
         return [("strategy", passed, reasons, gate_results)]
     if isinstance(gate_results, (list, tuple)):
+        if len(gate_results) == 2 and isinstance(gate_results[0], (bool, np.bool_)):
+            passed, reasons = _gate_value(gate_results)
+            return [("strategy", passed, reasons, {})]
         entries = []
         for position, value in enumerate(gate_results, start=1):
+            passed, reasons = _gate_value(value)
             payload = value if isinstance(value, Mapping) else {}
-            passed, reasons = _gate_value(payload) if payload else (bool(value), [])
             name = str(payload.get("name", payload.get("rule", position)))
             entries.append((name, passed, reasons, payload))
         return entries
-    return []
+    passed, reasons = _gate_value(gate_results)
+    return [("strategy", passed, reasons, {})]
 
 
 def _best_bucket(frame: pd.DataFrame, dimension: str) -> tuple[str | None, Mapping[str, Any]]:
@@ -773,10 +828,35 @@ def _best_window(stats: Sequence[Mapping[str, object]]) -> str | None:
 def write_conclusions(gate_results: object, path: Path) -> None:
     """Write OOS validation, evidence-based choices, risks and final conclusions."""
     outcomes = _outcomes(gate_results)
-    any_passed = any(passed for _, passed, _, _ in outcomes)
+    reported_pass = any(passed for _, passed, _, _ in outcomes)
+    primary: Mapping[str, Any] = next(
+        (payload for _, passed, _, payload in outcomes if passed),
+        outcomes[0][3] if outcomes else {},
+    )
+
+    # A caller-reported pass is not sufficient: the OOS expectancy CI must
+    # exclude zero, and the pinned gate-multiplier stress row must stay
+    # positive when one is supplied. Otherwise the report fails closed.
+    ci_low, _ = _ci_bounds(primary)
+    ci_value = _finite_float(ci_low)
+    ci_ok = ci_value is not None and ci_value > 0.0
+    stress = _frame(primary.get("stress"), ["multiplier", "expectancy"])
+    gate_multiplier = _gate_multiplier()
+    stress_ok = True
+    if (
+        not stress.empty
+        and gate_multiplier is not None
+        and "multiplier" in stress.columns
+        and "expectancy" in stress.columns
+    ):
+        row = stress.loc[pd.to_numeric(stress["multiplier"], errors="coerce") == gate_multiplier]
+        if not row.empty:
+            stressed = _finite_float(row.iloc[0]["expectancy"])
+            stress_ok = stressed is not None and stressed > 0.0
+    validated = reported_pass and ci_ok and stress_ok
     status = (
         "VALIDATED — acceptance gate cleared"
-        if any_passed
+        if validated
         else "EXPLORATORY — no validated strategy found"
     )
     lines = _header(
@@ -799,10 +879,19 @@ def write_conclusions(gate_results: object, path: Path) -> None:
         )
     else:
         lines.append("No gate evidence was supplied; nothing can be validated.")
-    primary: Mapping[str, Any] = next(
-        (payload for _, passed, _, payload in outcomes if passed),
-        outcomes[0][3] if outcomes else {},
-    )
+    if reported_pass and not validated:
+        withheld: list[str] = []
+        if not ci_ok:
+            withheld.append("the 95% CI lower bound is missing, non-finite or not > 0")
+        if not stress_ok:
+            withheld.append("the gate-multiplier stress expectancy is not positive")
+        lines.extend(
+            [
+                "",
+                "The caller reported PASS, but VALIDATED status is withheld "
+                f"because {'; '.join(withheld)}. Status is forced to EXPLORATORY.",
+            ]
+        )
 
     metrics = primary.get("oos_metrics")
     if isinstance(metrics, Mapping):
@@ -941,9 +1030,7 @@ def write_conclusions(gate_results: object, path: Path) -> None:
     )
 
     lines.extend(["## Why it worked / under which conditions it failed", ""])
-    if any_passed:
-        stress = _frame(primary.get("stress"), ["multiplier", "expectancy"])
-        gate_multiplier = _gate_multiplier()
+    if validated:
         stressed_expectancy = "n/a"
         if not stress.empty and gate_multiplier is not None:
             row = stress.loc[
@@ -979,7 +1066,7 @@ def write_conclusions(gate_results: object, path: Path) -> None:
     for risk in caller_risks:
         lines.append(f"- {risk}")
     lines.extend(["", "## Final conclusions", ""])
-    if any_passed:
+    if validated:
         lines.append(
             "A strategy candidate cleared all five OOS conditions. Treat it "
             "as VALIDATED only within the stated data, cost and borrow "

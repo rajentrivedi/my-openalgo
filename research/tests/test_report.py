@@ -194,6 +194,83 @@ def test_failed_gate_writes_no_validated_strategy(tmp_path: Path) -> None:
     assert "OOS trades 12 < 30 required" in text
 
 
+def test_failed_bare_gate_tuple_never_validates(tmp_path: Path) -> None:
+    """A bare (False, reasons) tuple must not be coerced by sequence truthiness."""
+    path = tmp_path / "conclusions.md"
+    report.write_conclusions((False, ["OOS trades 12 < 30 required"]), path)
+    text = path.read_text(encoding="utf-8")
+    assert "**Status: EXPLORATORY" in text
+    assert "**Status: VALIDATED" not in text
+    assert "no validated strategy found" in text
+    assert "OOS trades 12 < 30 required" in text
+
+
+def test_failed_gate_tuple_inside_list_never_validates(tmp_path: Path) -> None:
+    """Non-empty tuples/strings in a list are not passing gate outcomes."""
+    path = tmp_path / "conclusions.md"
+    report.write_conclusions(
+        [(False, ["CI includes zero"]), (False, ["profit factor too low"])], path
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "**Status: EXPLORATORY" in text
+    assert "**Status: VALIDATED" not in text
+    assert "no validated strategy found" in text
+    assert "CI includes zero" in text
+    assert "profit factor too low" in text
+
+
+@pytest.mark.parametrize("ci_low", [None, float("nan"), -0.1, 0.0, "n/a"])
+def test_reported_pass_without_positive_ci_is_not_validated(tmp_path: Path, ci_low: object) -> None:
+    path = tmp_path / "conclusions.md"
+    report.write_conclusions({"gate": (True, []), "ci_low": ci_low, "stress": _stress()}, path)
+    text = path.read_text(encoding="utf-8")
+    assert "**Status: EXPLORATORY" in text
+    assert "**Status: VALIDATED" not in text
+    assert "no validated strategy found" in text
+    assert "VALIDATED status is withheld" in text
+
+
+def test_reported_pass_with_negative_gate_stress_is_not_validated(tmp_path: Path) -> None:
+    path = tmp_path / "conclusions.md"
+    report.write_conclusions(
+        {
+            "gate": (True, []),
+            "ci_low": 0.5,
+            "stress": pd.DataFrame(
+                {"multiplier": [1.0, 2.0, 3.0], "expectancy": [123.4, -1.0, -5.5]}
+            ),
+        },
+        path,
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "**Status: EXPLORATORY" in text
+    assert "**Status: VALIDATED" not in text
+    assert "gate-multiplier stress expectancy is not positive" in text
+
+
+def test_data_quality_report_wrapper_adds_status_without_losing_heading(
+    tmp_path: Path,
+) -> None:
+    findings = pd.DataFrame(
+        [
+            {
+                "check": "duplicate_keys",
+                "severity": "error",
+                "rows_affected": 0,
+                "detail": "no duplicate keys",
+            }
+        ],
+        columns=FINDING_COLUMNS,
+    )
+    path = tmp_path / "data_quality_report.md"
+    report.write_data_quality_report(findings, path)
+    text = path.read_text(encoding="utf-8")
+    status = "**Status: EXPLORATORY — data quality audit, not a strategy result**"
+    assert status in text
+    assert "## Data Quality" in text
+    assert text.index(status) < text.index("## Data Quality")
+
+
 def test_plot_equity_and_drawdown_writes_one_png(tmp_path: Path) -> None:
     report.plot_equity_and_drawdown(_result(_trades()), tmp_path)
     files = sorted(path.name for path in tmp_path.glob("*.png"))
@@ -284,6 +361,8 @@ def test_conclusions_support_multiple_candidate_gate_results(tmp_path: Path) -> 
             "orb_15": {
                 "gate": {"passed": True, "reasons": []},
                 "oos_metrics": {"total_trades": 35, "profit_factor": 1.5},
+                "ci_low": 0.25,
+                "ci_high": 1.5,
             },
             "orb_5": {
                 "gate": {"passed": False, "reasons": ["OOS trades 8 < 30 required"]},
