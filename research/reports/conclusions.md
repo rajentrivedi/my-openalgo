@@ -67,12 +67,12 @@ Stage 1 `entry_hour` is degenerate: every scanner signal is sampled at the 09:29
 | --- | --- | --- | --- | --- | --- | --- |
 | 09:15–09:30 | 0 | n/a | n/a | n/a | n/a | n/a |
 | 09:30–10:00 | 2 | 0 | -612.8 | 0 | 0 | 0.5 |
-| 10:00–10:30 | 2 | 0 | -638.1 | 0 | 0 | 0.5 |
-| 10:30–11:30 | 7 | 0 | -555.8 | 0 | 0 | 0.5 |
-| 11:30–13:30 | 20 | 0.15 | -337 | 0.2446 | 0.225 | 0.425 |
-| 13:30–14:30 | 6 | 0.3333 | 72.9 | 1.246 | 0.5 | 0.5107 |
-| 14:30–15:15 | 45 | 0.3333 | -59.96 | 0.6318 | 0.3366 | 0.217 |
-**Best trading time window: 13:30–14:30** — 6 trades, expectancy 72.9, win rate 0.3333. Chosen from Stage 2 entry timestamps and net P&L, not Stage 1 `entry_hour` buckets.
+| 10:00–10:30 | 7 | 0 | -637.7 | 0 | 0 | 0.5 |
+| 10:30–11:30 | 15 | 0.4 | -58.65 | 0.826 | 0.4499 | 0.3 |
+| 11:30–13:30 | 38 | 0.3421 | -90.95 | 0.585 | 0.3403 | 0.2624 |
+| 13:30–14:30 | 22 | 0.2727 | -67.75 | 0.5824 | 0.3657 | 0.2315 |
+| 14:30–15:15 | 16 | 0.25 | -152.8 | 0.2299 | 0.2208 | 0.2911 |
+**Best trading time window: 10:30–11:30** — 15 trades, expectancy -58.65, win rate 0.4. Chosen from Stage 2 entry timestamps and net P&L, not Stage 1 `entry_hour` buckets.
 
 The 09:15–09:30 window is impossible by construction: the 09:29 signal precedes it and the earliest entry is 09:30.
 Stage 1 MFE/MAE are true intraday excursions from the signal price; the per-stock ranking and window MFE/MAE are realised entry-to-exit excursions (a lower bound). They are not interchangeable.
@@ -103,6 +103,7 @@ No strategy is recommended. Exploratory leaders are not evidence of future profi
 - Stage 1 figures are exploratory event counts, not costs or expectancy; no result is a live performance claim and no trading is executed.
 - CI is a 95% Student-t interval on OOS net P&L (ci_low=-231.7).
 - Gate multiplier 2x expectancy -216.1; short borrow and price-band filters are unverified assumptions.
+- Scanner floors listed above are recorded, not applied: descriptive research findings only. The frozen shortlist used all accepted signals.
 
 ## Final conclusions
 

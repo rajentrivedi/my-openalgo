@@ -5,8 +5,10 @@
 Selected from the first 60% of signal dates (config `splits`) and their bars only. Validation and OOS frames were not read by any selection function and cannot change this list. Family ranking used the pinned `fixed_2r` exit; exit levels were then ranked within each surviving family on research P&L.
 
 - Research rows: 1405; unique signal dates: 258
-- Scanner floors derived from research Stage 1 buckets: {'chg_pct_min': 2.0, 'rsi_min': 75.0}
+- Scanner floors from research Stage 1 buckets (recorded, not applied): {'chg_pct_min': 2.0, 'rsi_min': 75.0}
 - Candidate count: 24
+
+The scanner floors above are a descriptive research finding (best scanner thresholds), not filters. No signal was removed or re-selected by them: the frozen candidates were ranked on all accepted research signals.
 
 ## Family ranking (research expectancy, net of costs)
 
