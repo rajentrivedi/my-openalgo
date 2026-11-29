@@ -53,14 +53,18 @@ def load_scanner_signals(path: Path) -> pd.DataFrame:
 def load_session_bars(
     signals: pd.DataFrame, db_path: Path, cache_dir: Path
 ) -> dict[tuple[str, str], pd.DataFrame]:
-    """Return 1-minute bars for every ``(symbol, date)`` in ``signals``.
+    """Return the source 1-minute bars for every ``(symbol, date)`` in ``signals``.
 
     Each frame is indexed by a tz-aware ``Asia/Kolkata`` DatetimeIndex and has
-    columns ``open, high, low, close, volume``. Bars are read once per
-    symbol-year from the read-only DuckDB and cached to
+    columns ``open, high, low, close, volume``. Rows are sliced per session and
+    returned exactly as the source holds them: nothing is padded, reindexed or
+    fabricated, so a session with missing minutes comes back short and a session
+    with no bars at all maps to an empty frame with the same columns and index
+    type. A complete NSE session is 375 one-minute bars (09:15-15:29 IST); that
+    completeness is audited downstream, not enforced here.
+
+    Bars are read once per symbol-year from the read-only DuckDB and cached to
     ``cache_dir/bars_1m_{symbol}_{year}.parquet``; later calls reuse the cache.
-    A session with no bars in the database maps to an empty frame with the same
-    columns and index type.
     """
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
