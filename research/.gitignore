@@ -1,0 +1,4 @@
+# Cached parquet extracted from the DuckDB source
+data/cache/
+# Generated report tables (markdown reports are tracked)
+reports/*.csv

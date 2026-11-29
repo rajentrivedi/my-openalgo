@@ -1,0 +1,31 @@
+# Pinned research pipeline configuration.
+# Every value here is a fixed constraint from the design spec - do not tune
+# these to improve results; they define what is being tested.
+capital: 100000
+risk_per_trade_pct: 0.5
+daily_max_loss: 3000
+max_concurrent_positions: 5
+
+signal_bar_time: "09:29"
+earliest_entry_time: "09:30"
+expected_bars_per_session: 375
+
+# Chronological splits by signal date: research / validation / untouched OOS.
+splits: [0.6, 0.2, 0.2]
+
+gate:
+  min_oos_trades: 30
+  min_profit_factor: 1.3
+  max_drawdown_pct: 10
+  slippage_multiplier: 2
+
+# Parameter bands probed per strategy family. chg_pct must stay inside the
+# scanner's own 2.0-2.999 band; vol_ratio and rsi come from existing columns.
+threshold_bands:
+  chg_pct: [2.0, 3.0]
+  vol_ratio: [1.5, 2, 2.5, 3, 4, 5]
+  rsi: [50, 55, 60, 65, 70, 75]
+
+shortlist:
+  max_families: 6
+  max_param_sets_per_family: 4
