@@ -90,6 +90,20 @@ def test_forward_metrics_ignore_pre_signal_and_signal_bars():
     assert bool(row.continues_above_signal_price) is True
 
 
+def test_two_accepted_signals_share_one_session():
+    """k=2 accepted rows in one (symbol,date) each get their own forward metrics."""
+    bars = _session([102.0] * 22, [98.0] * 22, [101.0] * 22)
+    signals = pd.concat([_signals(ltp=100.0), _signals(ltp=101.0)], ignore_index=True)
+
+    out = screen_events(signals, {("AAA", DATE): bars})
+
+    assert len(out) == 2
+    assert out.iloc[0].forward_return_pct == pytest.approx(1.0)
+    assert out.iloc[1].forward_return_pct == pytest.approx(0.0)
+    assert bool(out.iloc[0].continues_above_signal_price) is True
+    assert bool(out.iloc[1].continues_above_signal_price) is False
+
+
 def test_handles_microsecond_resolution_bars():
     """DuckDB/parquet sessions are datetime64[us], not the default [ns]."""
     bars = _session([102.0] * 22, [98.0] * 22, [101.0] * 22)

@@ -162,7 +162,9 @@ def screen_events(
                 after & np.isfinite(close), np.arange(len(window))[:, None], -1
             ).max(axis=0)
             has_close = last_close_bar >= 0
-            last_close = close[np.maximum(last_close_bar, 0), columns]
+            # `close` is (bars, 1); the second advanced-index array must select
+            # that single column, not the per-signal `columns` used above.
+            last_close = close[np.maximum(last_close_bar, 0), 0]
             with np.errstate(divide="ignore", invalid="ignore"):
                 returns = np.where(price != 0, (last_close - price) / price * 100.0, np.nan)
             forward[rows] = np.where(has_close, returns, np.nan)
