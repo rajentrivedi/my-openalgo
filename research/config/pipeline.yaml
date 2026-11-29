@@ -13,6 +13,12 @@ expected_bars_per_session: 375
 # Chronological splits by signal date: research / validation / untouched OOS.
 splits: [0.6, 0.2, 0.2]
 
+# Rolling walk-forward diagnostics over research + validation dates only.
+# Non-overlapping test windows; the frozen shortlist is never refit per fold.
+walk_forward:
+  train_days: 120
+  test_days: 40
+
 gate:
   min_oos_trades: 30
   min_profit_factor: 1.3

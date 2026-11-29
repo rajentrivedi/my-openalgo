@@ -88,6 +88,47 @@ def load_session_bars(
     return bars_by_session
 
 
+def prior_session_volume_lookup(
+    signals: pd.DataFrame, db_path: Path, cache_dir: Path, signal_bar_time: str = "09:29"
+) -> dict[str, dict[str, tuple[float, float]]]:
+    """Return ``(volume through 09:29, full-day volume)`` for every cached trading day.
+
+    Unlike :func:`load_session_bars`, which returns only signal-date slices, this
+    reads complete cached symbol-years so the true prior *trading* session can
+    be found even when that day had no scanner signal. A previous calendar year
+    is included only when its cache file already exists, so a fresh run never
+    re-scans the whole DuckDB for years outside the signal range. The signal
+    frame is never changed and no volume value is rewritten.
+    """
+    cache_dir = Path(cache_dir)
+    pairs = signals[["symbol", "date"]].drop_duplicates()
+    signal_years: set[tuple[str, int]] = set()
+    for row in pairs.itertuples(index=False):
+        year = int(pd.Timestamp(row.date).year)
+        signal_years.add((str(row.symbol), year))
+    years = set(signal_years)
+    for symbol, year in signal_years:
+        previous = (symbol, year - 1)
+        if (cache_dir / f"bars_1m_{symbol}_{year - 1}.parquet").exists():
+            years.add(previous)
+
+    lookup: dict[str, dict[str, tuple[float, float]]] = {}
+    for symbol, year in sorted(years):
+        frame = _load_symbol_year(symbol, year, db_path, cache_dir)
+        if frame.empty:
+            continue
+        by_date = frame.groupby(frame.index.date, sort=True)
+        for day, bars in by_date:
+            clock = bars.index.strftime("%H:%M")
+            through = float(bars.loc[clock <= signal_bar_time, "volume"].sum())
+            full_day = float(bars["volume"].sum())
+            lookup.setdefault(symbol, {})[pd.Timestamp(day).strftime("%Y-%m-%d")] = (
+                through,
+                full_day,
+            )
+    return lookup
+
+
 def _load_symbol_year(symbol: str, year: int, db_path: Path, cache_dir: Path) -> pd.DataFrame:
     """Return one symbol-year of 1-minute bars, using the parquet cache."""
     cache_path = cache_dir / f"bars_1m_{symbol}_{year}.parquet"

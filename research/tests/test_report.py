@@ -436,6 +436,54 @@ def test_robustness_reports_fragility_and_gate_multiplier_row(tmp_path: Path) ->
     assert "fixed exposure" in text.lower()
 
 
+def test_strategy_rules_flags_variants_not_evaluated(tmp_path: Path) -> None:
+    """Unevaluated presets must be labelled, never presented as tested."""
+    report.write_strategy_rules(
+        {},
+        {"fixed_2r": {"target_r": 2.0}, "orb_opposite_stop": {"stop_pct": 0.0}},
+        tmp_path / "strategy_rules.md",
+        unevaluated=("orb_opposite_stop",),
+    )
+    text = (tmp_path / "strategy_rules.md").read_text(encoding="utf-8")
+    assert "Variants NOT evaluated" in text
+    assert "`orb_opposite_stop`" in text
+    assert "reduce to `fixed_2r`" in text
+
+
+def test_baseline_risks_match_engine_incomplete_session_behavior() -> None:
+    """Docs must not claim stops go unresolved or sessions get excluded."""
+    text = " ".join(report.BASELINE_RISKS)
+    assert "squared off" in text
+    assert "retained" in text
+    assert "unresolved" not in text
+    assert "exclusion count" not in text
+
+
+def test_write_robustness_renders_walk_forward_folds(tmp_path: Path) -> None:
+    """The report must expose wired folds, not only sensitivity and stress."""
+    folds = [
+        {
+            "candidate": "r :: fixed_2r",
+            "fold": 1,
+            "train_start": "2026-01-01",
+            "train_end": "2026-01-03",
+            "test_start": "2026-01-04",
+            "test_end": "2026-01-05",
+            "train_trades": 12,
+            "train_expectancy": 1.5,
+            "test_trades": 6,
+            "test_expectancy": -0.25,
+        }
+    ]
+    report.write_robustness(
+        pd.DataFrame(), pd.DataFrame(), tmp_path / "robustness.md", walk_forward=folds
+    )
+    text = (tmp_path / "robustness.md").read_text(encoding="utf-8")
+    assert "Walk-forward folds" in text
+    assert "2026-01-04" in text and "r :: fixed_2r" in text
+    assert "research and validation dates only" in text
+
+
 def test_stock_rankings_keep_insufficient_sample_and_mfe_caveat(tmp_path: Path) -> None:
     path = tmp_path / "stock_rankings.md"
     report.write_stock_rankings(_rankings(), path)

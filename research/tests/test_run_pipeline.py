@@ -171,8 +171,183 @@ def test_stage1_input_is_restricted_to_accepted_research_rows() -> None:
     }
 
 
+def test_walk_forward_evaluates_frozen_candidates_on_research_validation_dates(monkeypatch) -> None:
+    """Wired folds must be rolling, OOS-free and must not touch the shortlist."""
+    from research.src import run_pipeline
+
+    def dates(prefix: str, first: int, count: int) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "date": [f"2026-01-{day:02d}" for day in range(first, first + count)],
+                "symbol": [prefix] * count,
+                "reconstruction_status": ["unique"] * count,
+                "signal_time": [pd.Timestamp("2026-01-01 09:29", tz="Asia/Kolkata")] * count,
+            }
+        )
+
+    research = dates("R", 1, 10)
+    validation_frame = dates("V", 11, 10)
+    oos = dates("O", 21, 10)
+    shortlist = [
+        {
+            "rule": "momentum_continuation",
+            "exit_spec": "fixed_2r",
+            "direction": "long",
+            "timeframe_minutes": 15,
+        }
+    ]
+    before = [dict(row) for row in shortlist]
+    config = {
+        "gate": {"slippage_multiplier": 2},
+        "walk_forward": {"train_days": 3, "test_days": 2},
+    }
+    monkeypatch.setattr(
+        run_pipeline,
+        "_generate_entries",
+        lambda *args, **kwargs: {"momentum_continuation": []},
+    )
+    empty = BacktestResult([], pd.Series(dtype=float), pd.DataFrame())
+    monkeypatch.setattr(run_pipeline, "_run_exit", lambda *args, **kwargs: empty)
+    evaluation = run_pipeline.evaluate_shortlist(
+        shortlist,
+        validation_frame,
+        oos,
+        {},
+        {},
+        config,
+        {},
+        {},
+        pd.DataFrame(),
+        research_frame=research,
+        research_sessions={},
+    )
+    folds = evaluation["walk_forward"]
+    assert len(folds) > 1
+    assert shortlist == before
+    assert all(
+        not (set(fold["train_dates"]) | set(fold["test_dates"])) & set(oos["date"])
+        for fold in folds
+    )
+    tests = [set(fold["test_dates"]) for fold in folds]
+    assert all(tests[i].isdisjoint(tests[j]) for i in range(len(tests)) for j in range(i))
+    assert all(fold["candidate"] == "momentum_continuation :: fixed_2r" for fold in folds)
+
+
 def test_parse_args_defaults_and_stage() -> None:
     assert parse_args([]).stage == "all"
     assert parse_args(["--stage", "audit"]).stage == "audit"
     assert parse_args(["--stage", "screen"]).stage == "screen"
     assert parse_args(["--stage", "backtest"]).stage == "backtest"
+
+
+def test_selection_state_round_trip(tmp_path: Path) -> None:
+    """The backtest-only stage must replay the exact frozen research selection."""
+    from research.src.run_pipeline import load_selection_state, write_selection_state
+
+    signals = pd.DataFrame({"symbol": ["A"], "date": ["2026-01-01"]})
+    config = {"splits": [0.6, 0.2, 0.2], "shortlist": {"max_families": 2}}
+    shortlist = [
+        {"rule": "orb_5", "params": "fixed_2r", "exit_spec": "fixed_2r", "direction": "long"}
+    ]
+    buckets = pd.DataFrame({"params": ["a"], "expectancy": [1.0]})
+    path = tmp_path / "selection_state.json"
+    write_selection_state(path, signals, config, shortlist, {"chg_pct_min": 2.0}, {}, buckets)
+
+    loaded = load_selection_state(path, signals, config)
+    assert loaded is not None
+    assert loaded["shortlist"] == shortlist
+    assert loaded["filters"] == {"chg_pct_min": 2.0}
+    assert pd.DataFrame(loaded["buckets"]).equals(buckets)
+    other = pd.DataFrame({"symbol": ["B"], "date": ["2026-01-01"]})
+    assert load_selection_state(path, other, config) is None
+
+
+def test_backtest_stage_reuses_cached_selection_and_returns_gate_exit_code(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """--stage backtest skips audit/screen; a failed gate returns nonzero."""
+    import yaml
+
+    from research.src import run_pipeline
+
+    config = {
+        "splits": [0.6, 0.2, 0.2],
+        "gate": {"slippage_multiplier": 2},
+        "expected_bars_per_session": 375,
+        "walk_forward": {"train_days": 3, "test_days": 2},
+    }
+    config_path = tmp_path / "pipeline.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    signals = pd.DataFrame(
+        {"symbol": ["A", "B", "C"], "date": ["2026-01-01", "2026-01-02", "2026-01-03"]}
+    )
+    sessions = {("A", "2026-01-01"): pd.DataFrame({"close": [1.0]})}
+    monkeypatch.setattr(run_pipeline, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(run_pipeline, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(run_pipeline, "SCANNER_CSV", tmp_path / "signals.csv")
+    monkeypatch.setattr(run_pipeline, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(run_pipeline.data_loader, "load_scanner_signals", lambda _: signals)
+    monkeypatch.setattr(run_pipeline.data_loader, "load_session_bars", lambda *a: sessions)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("audit/screen must not rerun when cached selection exists")
+
+    monkeypatch.setattr(run_pipeline, "run_audit_stage", forbidden)
+    monkeypatch.setattr(run_pipeline, "build_shortlist", forbidden)
+    monkeypatch.setattr(run_pipeline.stage1_screen, "screen_events", forbidden)
+    monkeypatch.setattr(
+        run_pipeline.signal_time,
+        "reconstruct_all",
+        lambda frame, bars: frame.assign(
+            reconstruction_status="unique", signal_time=pd.Timestamp("2026-01-01 09:29")
+        ),
+    )
+    monkeypatch.setattr(run_pipeline, "write_manifest", lambda *a, **k: None)
+    monkeypatch.setattr(run_pipeline, "write_reports", lambda *a, **k: None)
+    monkeypatch.setattr(
+        run_pipeline,
+        "evaluate_shortlist",
+        lambda *a, **k: {
+            "comparison": [],
+            "gate_results": {"x": {"gate": (False, ["no edge"])}},
+            "oos_results": {},
+            "walk_forward": [],
+        },
+    )
+
+    state_path = tmp_path / "cache" / "selection_state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    run_pipeline.write_selection_state(
+        state_path,
+        signals,
+        config,
+        [{"rule": "orb_5", "exit_spec": "fixed_2r", "direction": "long"}],
+        {},
+        {},
+        pd.DataFrame(),
+    )
+
+    assert run_pipeline.main(["--stage", "backtest"]) == 1
+
+
+def test_audit_stage_returns_before_reconstruction(monkeypatch, tmp_path: Path) -> None:
+    """--stage audit writes only the data-quality report and exits zero."""
+    from research.src import run_pipeline
+
+    signals = pd.DataFrame({"symbol": ["A"], "date": ["2026-01-01"]})
+    monkeypatch.setattr(run_pipeline.data_loader, "load_scanner_signals", lambda _: signals)
+    monkeypatch.setattr(run_pipeline.data_loader, "load_session_bars", lambda *a: {})
+    monkeypatch.setattr(run_pipeline.data_loader, "prior_session_volume_lookup", lambda *a: {})
+    monkeypatch.setattr(run_pipeline, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        run_pipeline,
+        "run_audit_stage",
+        lambda *a, **k: pd.DataFrame({"severity": []}),
+    )
+    monkeypatch.setattr(run_pipeline, "write_manifest", lambda *a, **k: None)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Stage 1 must not run in the audit stage")
+
+    monkeypatch.setattr(run_pipeline.signal_time, "reconstruct_all", forbidden)
+    assert run_pipeline.main(["--stage", "audit"]) == 0

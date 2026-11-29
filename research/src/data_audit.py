@@ -119,11 +119,18 @@ def audit_scanner(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def prev_volume_consistency(
-    df: pd.DataFrame, sessions: Mapping[tuple[str, str], pd.DataFrame]
+    df: pd.DataFrame,
+    sessions: Mapping[tuple[str, str], pd.DataFrame],
+    prior_lookup: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
 ) -> pd.DataFrame:
     """Add both candidate ``prev_volume`` interpretations and their ratio deltas.
 
-    For each row the prior *available* session for the same symbol (the latest
+    When ``prior_lookup`` is supplied it maps symbol -> date -> ``(volume through
+    09:29, full-day volume)`` for every cached trading day, including days with
+    no scanner signal; that is the authoritative reference. Without it the
+    signal-keyed ``sessions`` mapping is used for backwards compatibility.
+
+    For each row the prior *trading* session for the same symbol (the latest
     session date strictly before the row's date) supplies two candidates:
 
     * ``prev_volume_prior_session_0929`` - cumulative volume through the 09:29
@@ -145,6 +152,11 @@ def prev_volume_consistency(
     dates_by_symbol = {
         symbol: [entry[0] for entry in entries] for symbol, entries in by_symbol.items()
     }
+    full_dates_by_symbol = (
+        {symbol: sorted(dates) for symbol, dates in prior_lookup.items()}
+        if prior_lookup is not None
+        else {}
+    )
 
     result = df.copy()
     prior_0929: list[float] = []
@@ -155,21 +167,29 @@ def prev_volume_consistency(
     for row in result.itertuples(index=False):
         symbol = str(row.symbol)
         date = pd.Timestamp(row.date).strftime("%Y-%m-%d")
-        entries = by_symbol.get(symbol, [])
-        index = bisect_left(dates_by_symbol.get(symbol, []), date) - 1
-        candidate = entries[index][1] if index >= 0 else None
+        if prior_lookup is not None:
+            ordered = full_dates_by_symbol.get(symbol, [])
+            index = bisect_left(ordered, date) - 1
+            reference = prior_lookup[symbol][ordered[index]] if index >= 0 else None
+            through_0929, full_day = reference if reference is not None else (np.nan, np.nan)
+        else:
+            entries = by_symbol.get(symbol, [])
+            index = bisect_left(dates_by_symbol.get(symbol, []), date) - 1
+            candidate = entries[index][1] if index >= 0 else None
+            if candidate is None:
+                through_0929, full_day = np.nan, np.nan
+            else:
+                clock = candidate.index.strftime("%H:%M")
+                through_0929 = float(candidate.loc[clock <= SIGNAL_BAR_TIME, "volume"].sum())
+                full_day = float(candidate["volume"].sum())
 
-        if candidate is None:
-            prior_0929.append(np.nan)
-            prior_full.append(np.nan)
+        prev_volume = float(row.prev_volume)
+        if not np.isfinite(through_0929) or not np.isfinite(full_day):
+            prior_0929.append(float(through_0929) if np.isfinite(through_0929) else np.nan)
+            prior_full.append(float(full_day) if np.isfinite(full_day) else np.nan)
             ratio_0929.append(np.nan)
             ratio_full.append(np.nan)
             continue
-
-        clock = candidate.index.strftime("%H:%M")
-        through_0929 = float(candidate.loc[clock <= SIGNAL_BAR_TIME, "volume"].sum())
-        full_day = float(candidate["volume"].sum())
-        prev_volume = float(row.prev_volume)
 
         prior_0929.append(through_0929)
         prior_full.append(full_day)
@@ -328,7 +348,8 @@ def write_data_quality_report(findings: pd.DataFrame, path: Path) -> None:
     The document opens with ``## Data Quality``, summarises every finding in a
     table, then renders one ``### <check>`` section per row. A closing
     ``### Downstream handling of incomplete sessions`` section records the
-    policy that short sessions are never padded or silently dropped.
+    policy that short sessions are retained, never padded or excluded, and
+    that the engine squares off at the last available bar.
     """
     missing = [column for column in FINDING_COLUMNS if column not in findings.columns]
     if missing:
@@ -371,17 +392,23 @@ def write_data_quality_report(findings: pd.DataFrame, path: Path) -> None:
             "Incomplete sessions are retained exactly as the source provides them. "
             "The loader has never padded, forward-filled, interpolated or fabricated "
             "bars, and this audit does not drop short sessions from the scanner frame. "
-            "Downstream stages must:",
+            "The backtest engine retains them, simulates only the bars present, "
+            "and every open position is squared off at the last available bar's "
+            "close (normally 15:29). Downstream stages therefore:",
             "",
             "1. Check the session bar count against the expected 375 bars before "
-            "using a fixed-length window; if the window is short, skip the signal "
-            "and record the exclusion reason instead of padding the frame.",
-            "2. Measure outcomes only over available bars; a target or stop that "
-            "would fall after the last available bar is unresolved, not a fill.",
-            "3. Report the number of excluded incomplete sessions alongside any "
-            "strategy result so the sample is not silently reduced.",
+            "using a fixed-length window; a short window is used as-is, never "
+            "padded, and no signal is excluded on bar count alone.",
+            "2. Measure outcomes only over available bars: a stop or target can "
+            "fire only on a bar that exists in the source. A level that would "
+            "fall beyond the final bar has no fill; the position is closed at "
+            "the EOD square-off on the last available bar instead.",
+            "3. Report the incomplete-session count (478 signal sessions in this "
+            "dataset) next to any strategy result. No incomplete session is "
+            "excluded, so there is no excluded-session total to report.",
             "4. Treat `prev_volume` and `vol_ratio` as supplied screening inputs; "
-            "do not recompute or replace them from the 1-minute bars.",
+            "the audit's prior-trading-session candidates diagnose their "
+            "provenance but never recompute or replace those fields.",
             "",
         ]
     )

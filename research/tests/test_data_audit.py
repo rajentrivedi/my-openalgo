@@ -218,6 +218,23 @@ def test_prev_volume_consistency_compares_both_interpretations():
     assert row["prev_volume_ratio_full_day"] == pytest.approx(30.0 / 130.0)
 
 
+def test_prev_volume_consistency_uses_full_prior_trading_session():
+    """A prior non-signal trading day must be the reference, not the prior signal day."""
+    df = pd.DataFrame(
+        {"date": [pd.Timestamp("2026-01-03")], "symbol": ["X"], "prev_volume": [30.0]}
+    )
+    signal_sessions = {("X", "2026-01-02"): pd.DataFrame({"volume": [999.0]})}
+    full_lookup = {"X": {"2026-01-02": (30.0, 130.0)}}
+
+    result = prev_volume_consistency(df, signal_sessions, prior_lookup=full_lookup)
+
+    row = result.iloc[0]
+    assert row["prev_volume_prior_session_0929"] == 30.0
+    assert row["prev_volume_full_day"] == 130.0
+    assert row["prev_volume_ratio_0929"] == pytest.approx(1.0)
+    assert row["prev_volume_ratio_full_day"] == pytest.approx(30.0 / 130.0)
+
+
 def test_prev_volume_consistency_is_nan_without_a_prior_session():
     df = pd.DataFrame(
         {"date": [pd.Timestamp("2026-01-02")], "symbol": ["X"], "prev_volume": [30.0]}
@@ -257,3 +274,8 @@ def test_write_data_quality_report_has_heading_and_one_section_per_check(tmp_pat
     assert "Rows affected: `5`" in text
     assert "### Downstream handling of incomplete sessions" in text
     assert "never padded" in text
+    # The engine squares off at the last available bar; it does not exclude a
+    # short session nor leave a stop unresolved after its final bar.
+    assert "squared off" in text and "last available bar" in text
+    assert "unresolved, not a fill" not in text
+    assert "exclusion count" not in text

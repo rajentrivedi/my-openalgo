@@ -16,12 +16,20 @@ scanner floors are recorded as descriptive findings and are never applied.
 Confidence intervals on OOS expectancy are Student-t intervals on realised net
 P&L, never Wilson intervals on win rate. A missing or non-positive lower bound
 fails the gate, and a failed gate is reported as ``no validated strategy found``.
+
+Stage dispatch is explicit. ``--stage audit`` writes only the data-quality
+report; ``--stage screen`` freezes the research-only shortlist; ``--stage
+backtest`` reuses that frozen selection from a cache written by screen/all and
+runs Stage 2 + reports only (rebuilding the cache with a printed notice if it
+is absent or stale); ``--stage all`` does everything. Exit status is 0 only
+when the strict gate passes, otherwise 1 — artifacts are written in both cases.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -60,6 +68,7 @@ REPORTS_DIR = RESEARCH_ROOT / "reports"
 STAGES = ("audit", "screen", "backtest", "all")
 DATA_QUALITY_REPORT = "data_quality_report.md"
 SHORTLIST_REPORT = "shortlist.md"
+SELECTION_STATE_FILE = "selection_state.json"
 
 BASE_EXIT_SPEC = "fixed_2r"
 CI_CONFIDENCE = 0.95
@@ -82,7 +91,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--stage",
         choices=STAGES,
         default="all",
-        help="audit, screen, backtest, or the full end-to-end run (default: all)",
+        help=(
+            "audit: data quality only; screen: Stage 1 + frozen shortlist; "
+            "backtest: Stage 2 + reports only, reusing the cached frozen "
+            "shortlist from a prior screen/all run (rebuilds it if missing); "
+            "all: full end-to-end run (default). Exit code is 0 only when the "
+            "OOS gate passes; a failed gate returns 1 after writing all artifacts."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -215,8 +230,10 @@ def _prev_volume_finding(frame: pd.DataFrame) -> pd.DataFrame:
             else "full_day"
         )
         reading = (
-            f"{closer} is the closer basis; neither is exact, so prev_volume and vol_ratio "
-            "remain supplied screening inputs and must not be recomputed from the 1-minute bars"
+            f"{closer} is the closer basis; neither is exact. The reference is the true prior "
+            "TRADING session (including days with no scanner signal) from cached symbol-years, "
+            "not merely the prior signal date. prev_volume and vol_ratio remain supplied "
+            "screening inputs and are never recomputed or replaced"
         )
     else:
         reading = "interpretation not established from evidence; no candidate is preferred"
@@ -244,11 +261,14 @@ def audit_findings(
     signals: pd.DataFrame,
     sessions: Mapping[tuple[str, str], pd.DataFrame],
     expected_bars: int,
+    prior_lookup: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
 ) -> pd.DataFrame:
     """Combine the additive scanner, session and prev-volume audit findings."""
     scanner = data_audit.audit_scanner(signals)
     session = data_audit.audit_sessions(sessions, expected_bars)
-    previous = _prev_volume_finding(data_audit.prev_volume_consistency(signals, sessions))
+    previous = _prev_volume_finding(
+        data_audit.prev_volume_consistency(signals, sessions, prior_lookup=prior_lookup)
+    )
     return pd.concat([scanner, session, previous], ignore_index=True)[
         list(data_audit.FINDING_COLUMNS)
     ]
@@ -259,9 +279,10 @@ def run_audit_stage(
     signals: pd.DataFrame,
     reports_dir: Path,
     expected_bars: int = 375,
+    prior_lookup: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
 ) -> pd.DataFrame:
     """Write the labelled data-quality report and return its finding rows."""
-    findings = audit_findings(signals, sessions, expected_bars)
+    findings = audit_findings(signals, sessions, expected_bars, prior_lookup=prior_lookup)
     reports_dir = Path(reports_dir)
     report.write_data_quality_report(findings, reports_dir / DATA_QUALITY_REPORT)
     return findings
@@ -373,9 +394,9 @@ def build_shortlist(
             exit_name: _finite_expectancy(
                 _run_exit(entry_lists[rule_name], research_sessions, config, exit_name)
             )
-            for exit_name in exits.EXIT_SPECS
+            for exit_name in exits.EVALUATED_EXITS
         }
-        for exit_name in _rank(list(exits.EXIT_SPECS), exit_scores)[:max_exits]:
+        for exit_name in _rank(list(exits.EVALUATED_EXITS), exit_scores)[:max_exits]:
             rule = rules[rule_name]
             shortlist.append(
                 {
@@ -482,6 +503,67 @@ def _trade_records(result: BacktestResult) -> list[dict[str, Any]]:
     return rows
 
 
+def walk_forward_evaluation(
+    shortlist: Sequence[Mapping[str, Any]],
+    research_frame: pd.DataFrame,
+    validation_frame: pd.DataFrame,
+    research_sessions: Mapping[tuple[str, str], pd.DataFrame],
+    validation_sessions: Mapping[tuple[str, str], pd.DataFrame],
+    config: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Rolling non-overlapping folds over research + validation dates only.
+
+    Each fold trains on ``walk_forward.train_days`` dates immediately preceding
+    a ``walk_forward.test_days`` window and advances by the test window. The
+    shortlist is frozen: a fold measures the same candidate again, it never
+    reselects a rule or exit. Train expectancy is an in-sample diagnostic; test
+    expectancy is the rolling out-of-sample observation. OOS dates never appear.
+    """
+    settings = config.get("walk_forward") or {}
+    train_days = int(settings.get("train_days", 120))
+    test_days = int(settings.get("test_days", 40))
+    combined = pd.concat([research_frame, validation_frame], ignore_index=True)
+    combined["_wf_date"] = pd.to_datetime(combined["date"]).dt.strftime("%Y-%m-%d")
+    dates = sorted(str(date) for date in combined["_wf_date"].dropna().unique())
+    folds = validation.walk_forward_splits(dates, train_days, test_days)
+    all_sessions = {**research_sessions, **validation_sessions}
+    rules = {
+        str(candidate["rule"]): entries.ENTRY_RULES[str(candidate["rule"])]
+        for candidate in shortlist
+        if str(candidate["rule"]) in entries.ENTRY_RULES
+    }
+
+    rows: list[dict[str, Any]] = []
+    for fold_number, (train_dates, test_dates) in enumerate(folds, start=1):
+        windows: dict[str, tuple[pd.DataFrame, dict[tuple[str, str], pd.DataFrame], dict]] = {}
+        for label, selected in (("train", train_dates), ("test", test_dates)):
+            frame = combined.loc[combined["_wf_date"].isin(selected)].copy()
+            sessions = _restrict_sessions(all_sessions, _session_keys(frame))
+            windows[label] = (frame, sessions, _generate_entries(frame, sessions, rules))
+
+        for candidate in shortlist:
+            rule_name = str(candidate["rule"])
+            exit_name = str(candidate["exit_spec"])
+            row: dict[str, Any] = {
+                "candidate": f"{rule_name} :: {exit_name}",
+                "fold": fold_number,
+                "train_start": train_dates[0],
+                "train_end": train_dates[-1],
+                "test_start": test_dates[0],
+                "test_end": test_dates[-1],
+                "train_dates": train_dates,
+                "test_dates": test_dates,
+            }
+            for label in ("train", "test"):
+                frame, sessions, generated = windows[label]
+                result = _run_exit(generated.get(rule_name, []), sessions, config, exit_name)
+                measured = metrics_module.compute_metrics(result)
+                row[f"{label}_trades"] = measured["total_trades"]
+                row[f"{label}_expectancy"] = measured["expectancy"]
+            rows.append(row)
+    return rows
+
+
 def evaluate_shortlist(
     shortlist: Sequence[Mapping[str, Any]],
     validation_frame: pd.DataFrame,
@@ -492,6 +574,9 @@ def evaluate_shortlist(
     family_scores: Mapping[str, float],
     filters: Mapping[str, float],
     buckets: pd.DataFrame,
+    *,
+    research_frame: pd.DataFrame | None = None,
+    research_sessions: Mapping[tuple[str, str], pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Evaluate the frozen shortlist on validation and untouched OOS only."""
     all_rules = entries.ENTRY_RULES
@@ -504,6 +589,18 @@ def evaluate_shortlist(
     oos_results: dict[str, BacktestResult] = {}
     validation_metrics: dict[str, dict[str, Any]] = {}
     multiplier = float(config["gate"]["slippage_multiplier"])
+    walk_forward = (
+        walk_forward_evaluation(
+            shortlist,
+            research_frame,
+            validation_frame,
+            research_sessions or {},
+            validation_sessions,
+            config,
+        )
+        if research_frame is not None
+        else []
+    )
 
     for candidate in shortlist:
         rule_name = str(candidate["rule"])
@@ -579,6 +676,7 @@ def evaluate_shortlist(
         "gate_results": gate_results,
         "oos_results": oos_results,
         "validation_metrics": validation_metrics,
+        "walk_forward": walk_forward,
         "buckets": buckets,
     }
 
@@ -609,7 +707,12 @@ def write_reports(
 
     report.write_scanner_summary(evaluation["buckets"], out / "scanner_summary.md")
     report.write_strategy_comparison(comparison, out / "strategy_comparison.md")
-    report.write_strategy_rules(entries.ENTRY_RULES, exits.EXIT_SPECS, out / "strategy_rules.md")
+    report.write_strategy_rules(
+        entries.ENTRY_RULES,
+        exits.EXIT_SPECS,
+        out / "strategy_rules.md",
+        unevaluated=exits.UNEVALUATED_EXITS,
+    )
 
     scores = {
         str(row["rule"]): (
@@ -627,7 +730,9 @@ def write_reports(
 
     sensitivity = validation.parameter_sensitivity(oos_results)
     stress = validation.cost_stress_test(best)
-    report.write_robustness(sensitivity, stress, out / "robustness.md")
+    report.write_robustness(
+        sensitivity, stress, out / "robustness.md", walk_forward=evaluation.get("walk_forward", [])
+    )
     report.write_conclusions(gate_results, out / "conclusions.md")
     report.plot_equity_and_drawdown(best, out)
     report.plot_monthly_returns(best, out)
@@ -646,6 +751,7 @@ def write_manifest(
     shortlist: Sequence[Mapping[str, Any]] | None = None,
     filters: Mapping[str, float] | None = None,
     reports_dir: Path = REPORTS_DIR,
+    gate_verdict: str | None = None,
 ) -> None:
     """Record input hashes, UTC time and the stage that produced the reports."""
     splits = tuple(float(value) for value in config["splits"])
@@ -676,12 +782,72 @@ def write_manifest(
             else "n/a"
         ),
         "expectancy_ci": f"{CI_CONFIDENCE:.0%} Student-t interval on OOS trade net P&L",
+        "gate_verdict": gate_verdict or "n/a (no gate evaluated in this stage)",
     }
     report.write_run_manifest(Path(reports_dir) / report.RUN_MANIFEST, inputs)
 
 
+def _config_fingerprint(config: Mapping[str, Any]) -> str:
+    return hashlib.sha256(yaml.safe_dump(dict(config), sort_keys=True).encode()).hexdigest()
+
+
+def _signals_fingerprint(signals: pd.DataFrame) -> str:
+    return str(int(pd.util.hash_pandas_object(signals, index=False).sum()))
+
+
+def write_selection_state(
+    path: Path,
+    signals: pd.DataFrame,
+    config: Mapping[str, Any],
+    shortlist: Sequence[Mapping[str, Any]],
+    filters: Mapping[str, float],
+    family_scores: Mapping[str, float],
+    buckets: pd.DataFrame,
+) -> None:
+    """Persist the frozen research selection for a later backtest-only run."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "config_sha256": _config_fingerprint(config),
+        "signals_sha256": _signals_fingerprint(signals),
+        "shortlist": [dict(row) for row in shortlist],
+        "filters": dict(filters),
+        "family_scores": dict(family_scores),
+        "buckets": pd.DataFrame(buckets).to_dict(orient="records"),
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def load_selection_state(
+    path: Path, signals: pd.DataFrame, config: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Load a cached selection only when signals and config are unchanged."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+    if payload.get("config_sha256") != _config_fingerprint(config):
+        return None
+    if payload.get("signals_sha256") != _signals_fingerprint(signals):
+        return None
+    if not isinstance(payload.get("shortlist"), list) or not payload["shortlist"]:
+        return None
+    return payload
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the requested stage; ``all`` runs audit -> screen -> Stage 2 -> reports."""
+    """Run one stage. Audit/screen do not evaluate; backtest writes reports.
+
+    ``--stage backtest`` reuses the frozen shortlist cached by a prior
+    ``screen`` or ``all`` run in this checkout, so audit and Stage 1 are not
+    recomputed. If that cache is missing or stale it falls back to a full
+    rebuild and prints why. Regardless of stage, all artifacts are written
+    before returning: exit status 0 means the strict OOS gate passed, 1 means
+    it failed ("no validated strategy found").
+    """
     args = parse_args(argv)
     config = _load_config()
     reports_dir = REPORTS_DIR
@@ -692,10 +858,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     expected_bars = int(config["expected_bars_per_session"])
     print(f"Loaded {len(signals)} signals and {len(sessions)} sessions")
 
-    findings = run_audit_stage(sessions, signals, reports_dir, expected_bars)
-    errors = int((findings["severity"] == "error").sum())
-    print(f"Audit: {len(findings)} findings ({errors} error rows) -> {DATA_QUALITY_REPORT}")
     if args.stage == "audit":
+        prior_lookup = data_loader.prior_session_volume_lookup(signals, DB_PATH, CACHE_DIR)
+        findings = run_audit_stage(sessions, signals, reports_dir, expected_bars, prior_lookup)
+        errors = int((findings["severity"] == "error").sum())
+        print(f"Audit: {len(findings)} findings ({errors} error rows) -> {DATA_QUALITY_REPORT}")
         write_manifest(signals, sessions, config, args.stage, reports_dir=reports_dir)
         return 0
 
@@ -703,26 +870,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     status_counts = reconstructed["reconstruction_status"].value_counts().to_dict()
     print(f"Reconstruction: {status_counts}")
     parts = validation.split_by_date(reconstructed, tuple(float(v) for v in config["splits"]))
-    # Stage 1 is structurally research-only: accepted research rows and only
-    # their bars. No validation/OOS signal or bar reaches the screen.
     research_accepted = _accepted_signals(parts["research"])
     research_stage1_sessions = _restrict_sessions(sessions, _session_keys(research_accepted))
-    screened = stage1_screen.screen_events(research_accepted, research_stage1_sessions)
-    buckets = stage1_screen.bucket_screen(screened)
-    report.write_scanner_summary(buckets, reports_dir / "scanner_summary.md")
-    print(f"Stage 1: {len(screened)} research signals, {len(buckets)} buckets")
 
-    shortlist, filters, family_scores = build_shortlist(
-        research_accepted,
-        research_stage1_sessions,
-        buckets,
-        config,
-        reports_dir,
+    cached = (
+        load_selection_state(CACHE_DIR / SELECTION_STATE_FILE, signals, config)
+        if args.stage == "backtest"
+        else None
     )
-    print(f"Shortlist: {len(shortlist)} candidates frozen from research data")
-    if args.stage == "screen":
-        write_manifest(signals, sessions, config, args.stage, shortlist, filters, reports_dir)
-        return 0
+    if cached is None:
+        if args.stage == "backtest":
+            print("No usable cached selection; rebuilding Stage 0/1 before Stage 2")
+        prior_lookup = data_loader.prior_session_volume_lookup(signals, DB_PATH, CACHE_DIR)
+        findings = run_audit_stage(sessions, signals, reports_dir, expected_bars, prior_lookup)
+        errors = int((findings["severity"] == "error").sum())
+        print(f"Audit: {len(findings)} findings ({errors} error rows) -> {DATA_QUALITY_REPORT}")
+        # Stage 1 is structurally research-only: accepted research rows and only
+        # their bars. No validation/OOS signal or bar reaches the screen.
+        screened = stage1_screen.screen_events(research_accepted, research_stage1_sessions)
+        buckets = stage1_screen.bucket_screen(screened)
+        report.write_scanner_summary(buckets, reports_dir / "scanner_summary.md")
+        print(f"Stage 1: {len(screened)} research signals, {len(buckets)} buckets")
+
+        shortlist, filters, family_scores = build_shortlist(
+            research_accepted,
+            research_stage1_sessions,
+            buckets,
+            config,
+            reports_dir,
+        )
+        print(f"Shortlist: {len(shortlist)} candidates frozen from research data")
+        write_selection_state(
+            CACHE_DIR / SELECTION_STATE_FILE,
+            signals,
+            config,
+            shortlist,
+            filters,
+            family_scores,
+            buckets,
+        )
+        if args.stage == "screen":
+            write_manifest(signals, sessions, config, args.stage, shortlist, filters, reports_dir)
+            return 0
+    else:
+        print("Stage 2 only: reusing cached frozen shortlist (audit/screen not rerun)")
+        shortlist = [dict(row) for row in cached["shortlist"]]
+        filters = dict(cached["filters"])
+        family_scores = {str(key): float(value) for key, value in cached["family_scores"].items()}
+        buckets = pd.DataFrame(cached["buckets"])
 
     evaluation = evaluate_shortlist(
         shortlist,
@@ -734,6 +929,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         family_scores,
         filters,
         buckets,
+        research_frame=research_accepted,
+        research_sessions=research_stage1_sessions,
     )
     write_reports(evaluation, config, reports_dir)
     passed = sum(1 for name, payload in evaluation["gate_results"].items() if payload["gate"][0])
@@ -743,8 +940,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         else "no validated strategy found"
     )
     print(f"Stage 2: {len(shortlist)} candidates evaluated; gate verdict: {verdict}")
-    write_manifest(signals, sessions, config, args.stage, shortlist, filters, reports_dir)
-    return 0
+    write_manifest(
+        signals,
+        sessions,
+        config,
+        args.stage,
+        shortlist,
+        filters,
+        reports_dir,
+        gate_verdict=verdict,
+    )
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

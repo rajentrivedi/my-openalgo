@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from research.src import indicators
 from research.src.costs import CostModel, slippage_price, trade_cost
 from research.src.entries import Entry
 from research.src.exits import EXIT_SPECS, evaluate_exit
@@ -241,7 +242,12 @@ def run_backtest(
         for symbol in symbols:
             frame = sessions.get((symbol, date))
             if frame is not None and not frame.empty:
-                bars_by_symbol[symbol] = frame.sort_index(kind="stable")
+                # Exit presets read atr14 / vwap / ema9 from the bar. The loader
+                # supplies raw OHLCV, so enrich here (causally) or those variants
+                # silently collapse to the inherited fixed stop.
+                bars_by_symbol[symbol] = indicators.add_exit_indicators(frame).sort_index(
+                    kind="stable"
+                )
 
         entries_at: dict[pd.Timestamp, list[Entry]] = defaultdict(list)
         for entry in date_entries:

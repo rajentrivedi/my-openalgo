@@ -101,6 +101,19 @@ def add_atr(bars: pd.DataFrame, period: int = 14) -> pd.DataFrame:
     return result
 
 
+def add_exit_indicators(
+    bars: pd.DataFrame, *, atr_period: int = 14, ema_period: int = 9
+) -> pd.DataFrame:
+    """Add the causal columns the data-driven exit presets read.
+
+    ``atr_stop`` needs ``atr14``, ``ema_exit`` needs ``ema9`` and ``vwap_stop``
+    needs ``vwap``. All three indicators use only the current and earlier bars,
+    so enriching a session cannot leak future information into an exit. The
+    engine enriches only the sessions it actually simulates.
+    """
+    return add_ema(add_vwap(add_atr(bars, atr_period)), [ema_period])
+
+
 def opening_range(bars: pd.DataFrame, minutes: int) -> tuple[float, float]:
     """Return ``(high, low)`` of the first ``minutes`` 1-minute bars."""
     first = bars.iloc[:minutes]

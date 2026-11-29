@@ -113,6 +113,14 @@ def test_exit_event_frozen_with_exact_fields():
     assert set(event.__dataclass_fields__) == {"reason", "price", "timestamp"}
 
 
+def test_reference_level_variants_are_excluded_from_evaluation():
+    """No ORB/previous-candle reference level reaches the engine: do not claim a test."""
+    from research.src.exits import EVALUATED_EXITS, UNEVALUATED_EXITS
+
+    assert set(UNEVALUATED_EXITS) == {"orb_opposite_stop", "previous_candle_stop"}
+    assert set(EVALUATED_EXITS) == EXIT_KEYS - set(UNEVALUATED_EXITS)
+
+
 def test_exit_specs_cover_all_variants_with_documented_keys():
     assert set(EXIT_SPECS) == EXIT_KEYS
     assert all(set(spec) <= SPEC_KEYS for spec in EXIT_SPECS.values())
@@ -156,6 +164,24 @@ def test_atr_stop_uses_bar_atr_and_multiplier():
     bar = _bar(low=96.5, atr14=1.5)
     event = evaluate_exit(_entry(), bar, {"atr_period": 14, "atr_mult": 1.0})
     assert event is not None and event.reason == "stop" and event.price == 98.5
+
+
+def test_atr_stop_replaces_wider_inherited_stop():
+    """The ATR preset must use the bar's ATR even when the inherited stop is far away."""
+    entry = Entry(
+        "id",
+        "X",
+        "2026-01-01",
+        "long",
+        "r",
+        pd.Timestamp("2026-01-01 09:30", tz=IST),
+        100.0,
+        97.0,
+        102.0,
+    )
+    bar = _bar(low=96.5, atr14=0.5)
+    event = evaluate_exit(entry, bar, EXIT_SPECS["atr_stop"])
+    assert event is not None and event.reason == "stop" and event.price == 99.5
 
 
 def test_stop_pct_replaces_inherited_stop():

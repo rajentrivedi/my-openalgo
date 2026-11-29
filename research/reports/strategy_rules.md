@@ -49,4 +49,8 @@ These are the deterministic presets from Tasks 7-8. Entries fire at the next ava
 
 Time / EMA / VWAP exits decide on the signal bar and fill at the next bar's open; stop, target and EOD fills use their stated prices.
 
+## Variants NOT evaluated (no reference level)
+
+The following presets are specified above but were **not tested**: `orb_opposite_stop`, `previous_candle_stop`. The engine has no opening-range or previous-candle reference level on the entry, so these variants would reduce to `fixed_2r`; they are excluded from shortlist ranking and no result is claimed for them.
+
 Stage 1 `entry_hour` is degenerate: every scanner signal is sampled at the 09:29 15-minute bar close, so bucketing by it cannot identify a trading time window. The best trading time window is derived only from Stage 2 actual entry timestamps, not from Stage 1 buckets.

@@ -148,9 +148,11 @@ BASELINE_RISKS: tuple[str, ...] = (
     "The scanner CSV is restricted to chg_pct 2.0-2.999%, so the 1%, 1.5% and "
     "4% price-change thresholds in prompt section 5 cannot be tested from it.",
     "478 of 2,530 signal sessions in the source DuckDB have fewer than the "
-    "expected 375 one-minute bars (minimum 327). Short sessions are never "
-    "padded; a stop or target beyond the last available bar is unresolved, "
-    "not a fill, and the exclusion count must be reported with any result.",
+    "expected 375 one-minute bars (minimum 327). Short sessions are retained "
+    "and never padded or excluded; a stop or target can fire only on a bar "
+    "that exists, and every open position is squared off at the last "
+    "available bar's close. The short-session count (478) must be reported "
+    "with any result; there is no excluded-session count.",
     "prev_volume provenance is unverified: it may be the prior session's "
     "09:29 cumulative volume or that session's full-day total. The audit "
     "computes both candidates and their ratios; extreme vol_ratio values are "
@@ -388,8 +390,9 @@ def write_strategy_rules(
     entry_rules: Mapping[str, Mapping[str, Any]],
     exit_specs: Mapping[str, Mapping[str, Any]],
     path: Path,
+    unevaluated: Sequence[str] = (),
 ) -> None:
-    """Write every entry preset and exit variant with its exact fields."""
+    """Write every entry preset and exit variant, flagging any not evaluated."""
     lines = _header(
         "Exact entry and exit rules",
         "EXPLORATORY — rule specification, not a performance claim",
@@ -419,10 +422,23 @@ def write_strategy_rules(
             "Time / EMA / VWAP exits decide on the signal bar and fill at the "
             "next bar's open; stop, target and EOD fills use their stated prices.",
             "",
-            DEGENERACY_NOTE,
-            "",
         ]
     )
+    if unevaluated:
+        lines.extend(
+            [
+                "## Variants NOT evaluated (no reference level)",
+                "",
+                "The following presets are specified above but were **not tested**: "
+                + ", ".join(f"`{name}`" for name in unevaluated)
+                + ". The engine has no opening-range or previous-candle reference "
+                "level on the entry, so these variants would reduce to `fixed_2r`; "
+                "they are excluded from shortlist ranking and no result is claimed "
+                "for them.",
+                "",
+            ]
+        )
+    lines.extend([DEGENERACY_NOTE, ""])
     _write(path, lines)
 
 
@@ -484,8 +500,13 @@ def write_stock_rankings(df: pd.DataFrame, path: Path) -> None:
     _write(path, lines)
 
 
-def write_robustness(sensitivity: pd.DataFrame, stress: pd.DataFrame, path: Path) -> None:
-    """Write the OOS parameter-sensitivity and fixed-exposure cost-stress tables."""
+def write_robustness(
+    sensitivity: pd.DataFrame,
+    stress: pd.DataFrame,
+    path: Path,
+    walk_forward: Sequence[Mapping[str, Any]] = (),
+) -> None:
+    """Write OOS sensitivity, fixed-exposure stress and rolling-fold tables."""
     sens = _frame(
         sensitivity,
         [
@@ -502,9 +523,10 @@ def write_robustness(sensitivity: pd.DataFrame, stress: pd.DataFrame, path: Path
     lines = _header(
         "Robustness and sensitivity analysis",
         "EXPLORATORY — diagnostics from OOS results",
-        "Both tables use OOS-only results. Fragility is one parameter level "
-        "holding more than half of total positive profit contribution; the "
-        "gate, not this table, decides validation.",
+        "Sensitivity and stress tables use OOS-only results; the walk-forward "
+        "table uses research and validation dates only. Fragility is one "
+        "parameter level holding more than half of total positive profit "
+        "contribution; the gate, not this table, decides validation.",
     )
     lines.extend(["## Parameter sensitivity", ""])
     sens_columns = _columns(
@@ -559,6 +581,38 @@ def write_robustness(sensitivity: pd.DataFrame, stress: pd.DataFrame, path: Path
                 f"Gate-multiplier row ({_fmt(multiplier)}x): expectancy "
                 f"{_fmt(first.get('expectancy'))}; it must be strictly positive."
             )
+    lines.extend(["", "## Walk-forward folds", ""])
+    folds = list(walk_forward)
+    if not folds:
+        lines.append("No walk-forward folds were supplied; robustness is not established.")
+    else:
+        columns = (
+            "candidate",
+            "fold",
+            "train_start",
+            "train_end",
+            "train_trades",
+            "train_expectancy",
+            "test_start",
+            "test_end",
+            "test_trades",
+            "test_expectancy",
+        )
+        lines.extend(
+            _table(columns, (tuple(_fmt(row.get(column)) for column in columns) for row in folds))
+        )
+        candidates = len({row.get("candidate") for row in folds})
+        lines.extend(
+            [
+                "",
+                f"{len(folds)} fold rows across {candidates} frozen candidates. "
+                "Windows are rolling with non-overlapping test dates, built from "
+                "research and validation dates only; OOS stays untouched. Train "
+                "expectancy is an in-sample diagnostic, test expectancy the "
+                "rolling observation. No fold reselects a rule or exit: the "
+                "frozen shortlist is never altered, and a fold is not a gate pass.",
+            ]
+        )
     lines.extend(
         [
             "",

@@ -16,7 +16,8 @@ open (which would be look-ahead).
 Bars carry no state, so a trailing stop is anchored on the current close and may
 only tighten the inherited stop, never widen it. ``stop_pct`` is an explicit
 percentage stop that replaces the inherited ``Entry.stop``; ``atr_period`` and
-``atr_mult`` derive a tighter stop from a bar's ``atr<period>`` column. All other
+``atr_mult`` likewise replace it with ``price ± atr_mult × atr<period>`` from
+the bar. All other
 stop variants (opening-range opposite side, previous candle, VWAP) are expressed
 by the stop level carried on the ``Entry`` and selected by the caller's preset.
 
@@ -77,7 +78,13 @@ def _risk(entry: Entry) -> float:
 
 
 def _stop_level(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> float:
-    """Inherited stop, optionally tightened by ATR or replaced by ``stop_pct``."""
+    """Inherited stop, replaced by the ATR-based level or ``stop_pct`` when given.
+
+    The ATR preset replaces the inherited stop with ``entry price ± atr_mult ×
+    atr`` rather than only accepting a wider level. Entries derive their stop
+    from 15-minute ATR while the engine reads 1-minute ATR, so a "only tighten"
+    comparison would silently leave the preset identical to ``fixed_2r``.
+    """
     short = _is_short(entry)
     stop = _finite(entry.stop)
     price = _finite(entry.price)
@@ -89,8 +96,7 @@ def _stop_level(entry: Entry, bar: pd.Series, spec: Mapping[str, Any]) -> float:
         atr = _finite(bar.get(column, bar.get("atr")))
         if np.isfinite(atr) and atr > 0:
             candidate = price + multiple * atr if short else price - multiple * atr
-            tighter = candidate > stop if short else candidate < stop
-            if np.isfinite(candidate) and tighter:
+            if np.isfinite(candidate):
                 stop = candidate
 
     pct = _finite(spec.get("stop_pct"))
@@ -299,3 +305,12 @@ EXIT_SPECS: dict[str, Mapping[str, Any]] = _ExitSpecs(
         "eod_exit": {"eod_exit": True, "target_r": 2.0},
     }
 )
+
+# Two presets name a reference level that is not carried anywhere in the data
+# pipeline: entries always inherit an ATR-derived stop and the engine has no ORB
+# or previous-candle level to substitute. They are specified for completeness,
+# never ranked or reported as tested. See strategy_rules.md.
+UNEVALUATED_EXITS: tuple[str, ...] = ("orb_opposite_stop", "previous_candle_stop")
+EVALUATED_EXITS: dict[str, Mapping[str, Any]] = {
+    name: spec for name, spec in EXIT_SPECS.items() if name not in UNEVALUATED_EXITS
+}

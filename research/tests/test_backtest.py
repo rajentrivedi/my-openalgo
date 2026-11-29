@@ -234,6 +234,39 @@ def test_deferred_exit_fills_at_next_bar_open_not_signal_bar():
     assert trade.pnl_gross == pytest.approx((95.0 - 100.0) * 500)
 
 
+def _declining_session() -> dict[tuple[str, str], pd.DataFrame]:
+    """Flat 100 then a slow slide to 99: no 97 stop touch, but EMA/VWAP/ATR react."""
+    index = pd.date_range(f"{DATE} 09:15", periods=375, freq="min", tz=IST)
+    values = [100.0] * 200 + [99.0] * 175
+    frame = pd.DataFrame(
+        {
+            "open": values,
+            "high": [value + 0.1 for value in values],
+            "low": [value - 0.1 for value in values],
+            "close": values,
+            "volume": 1000.0,
+        },
+        index=index,
+    )
+    return {("X", DATE): frame}
+
+
+@pytest.mark.parametrize("variant", ["atr_stop", "ema_exit", "vwap_stop"])
+def test_data_driven_exit_variant_differs_from_fixed_2r(variant: str) -> None:
+    """Indicators must be present on engine bars or the variant is a silent no-op."""
+    entry = _entry(stop=97.0, target=106.0)
+    config = {**base_config(), "exit_spec": "fixed_2r"}
+    baseline = run_backtest([entry], _declining_session(), flat_cost_model(), config)
+    variant_config = {**base_config(), "exit_spec": variant}
+    changed = run_backtest([entry], _declining_session(), flat_cost_model(), variant_config)
+    assert len(baseline.trades) == len(changed.trades) == 1
+    fixed_trade, variant_trade = baseline.trades[0], changed.trades[0]
+    assert (variant_trade.exit_reason, variant_trade.exit_price) != (
+        fixed_trade.exit_reason,
+        fixed_trade.exit_price,
+    )
+
+
 def test_eod_square_off_with_no_exit_rule():
     config = {**base_config(), "exit_spec": {}}
     result = run_backtest(
