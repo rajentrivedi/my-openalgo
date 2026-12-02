@@ -198,6 +198,8 @@ packages = []
 
 # Pytest configuration
 [tool.pytest.ini_options]
+# Required for `research.tests` imports (and the repo's existing direct imports).
+pythonpath = ["."]
 testpaths = ["test"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
